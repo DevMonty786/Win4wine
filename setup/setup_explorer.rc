@@ -1,0 +1,14 @@
+/* The explorer and DLL builds are embedded as raw resources. The GitHub workflow copies them
+ * next to this file under these names before compiling; a DLL that could not be built is
+ * replaced by a tiny placeholder and setup simply skips installing it. */
+101 RCDATA "explorer_i386.exe"
+102 RCDATA "explorer_x86_64.exe"
+105 RCDATA "comdlg32_i386.dll"
+106 RCDATA "comdlg32_x86_64.dll"
+107 RCDATA "win32u_i386.dll"
+108 RCDATA "win32u_x86_64.dll"
+109 RCDATA "comctl32_i386.dll"
+110 RCDATA "comctl32_x86_64.dll"
+111 RCDATA "gdiplus_i386.dll"
+112 RCDATA "gdiplus_x86_64.dll"
+113 RCDATA "win32u_x86_64.so"

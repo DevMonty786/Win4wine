@@ -1,0 +1,293 @@
+# Cross-builds the custom Wine explorer.exe (PE-only, via mingw-w64, 32 + 64 bit)
+# from the files in overlay/programs/explorer/.
+#
+# Save this file as  .github/workflows/build.yml
+#
+# It is the same pipeline that already built your previous explorer.exe, with
+# these additions:
+#   1. A pre-flight check that every file listed in Makefile.in exists in the
+#      overlay (a forgotten new .c file would otherwise fail much later).
+#   2. The build runs in parallel (make -j) and, if it fails, is re-run
+#      serially so build.log ends with a readable first error.
+#   3. A non-fatal check that the produced files carry the Wine builtin marker.
+#   4. Older runs of the same branch are cancelled when you push again.
+#   5. After explorer.exe is built, setup_explorer.exe (setup/ folder in your repo) is
+#      compiled with mingw and embeds everything, so one file installs it all.
+#   6. comdlg32.dll (Open / Save dialog with the recent-files drop-down) is built from your uploaded
+#      sources in its own optional step, so a problem there never stops explorer.exe / setup.
+
+name: Build custom Wine explorer
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'overlay/**'
+      - 'setup/**'
+      - '.github/workflows/build.yml'
+
+concurrency:
+  group: build-explorer-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Same source as the build that already worked for you.
+  # To build against the Winlator tree instead, use:
+  #   WINE_REPO: https://github.com/brunodev85/wine-10.10-custom.git
+  #   WINE_REF:  main
+  WINE_REPO: https://gitlab.winehq.org/wine/wine.git
+  WINE_REF: wine-10.10
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout this repo (your overlay files)
+        uses: actions/checkout@v4
+        with:
+          path: overlay-repo
+
+      - name: Pre-flight - overlay matches Makefile.in
+        run: |
+          set -e
+          cd overlay-repo/overlay/programs/explorer
+          echo "Overlay files:"; ls -la
+          missing=0
+          for f in $(sed -n '/^SOURCES/,$p' Makefile.in | tr -d '\\' | grep -oE '[A-Za-z0-9_]+\.(c|rc)'); do
+            if [ ! -f "$f" ]; then
+              echo "::error::Makefile.in lists $f but it is not in overlay/programs/explorer"
+              missing=1
+            fi
+          done
+          for f in *.c; do
+            grep -q "$f" Makefile.in || echo "::warning::$f is in the overlay but not listed in Makefile.in, so it will NOT be built"
+          done
+          [ -f ../../../setup/setup_explorer.c ] || echo "::warning::setup/setup_explorer.c not found - setup_explorer.exe will not be built"
+          exit $missing
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential flex bison gettext perl \
+            gcc-mingw-w64 g++-mingw-w64 mingw-w64-tools \
+            libfreetype-dev libfontconfig-dev libpng-dev \
+            git
+
+      - name: Clone Wine source
+        run: |
+          git clone --depth 1 --branch "$WINE_REF" "$WINE_REPO" wine-src
+
+      - name: Apply your overlay onto programs/explorer
+        run: |
+          set -e
+          SRC=overlay-repo/overlay/programs/explorer
+          DST=wine-src/programs/explorer
+          cp -v "$SRC"/* "$DST"/
+
+      - name: Configure (PE-only, 32+64-bit, via mingw-w64)
+        working-directory: wine-src
+        run: |
+          set -o pipefail
+          mkdir build-pe
+          cd build-pe
+          # --without-x / --without-wayland: the display drivers are not built. FreeType is kept
+          # because win32u.so (unix side of win32u, needed next to win32u.dll) uses it for fonts.
+          ../configure \
+            --enable-archs=i386,x86_64 \
+            --with-mingw \
+            --disable-tests \
+            --without-x \
+            --without-wayland \
+            2>&1 | tee ../../configure.log
+
+      - name: Build
+        working-directory: wine-src/build-pe
+        run: |
+          set -o pipefail
+          # parallel first (fast); if anything fails, redo serially so the
+          # first real compiler error is the last thing in build.log
+          if ! make -j"$(nproc)" 2>&1 | tee ../../build.log; then
+            echo "::warning::parallel build failed, re-running serially to get a clean error"
+            make 2>&1 | tee -a ../../build.log
+          fi
+
+      # Windows 10 style Open / Save dialog (comdlg32 from your Winlator2WindowDesktop upload).
+      # Built AFTER the main build and allowed to fail on its own, so a problem in the dialog can
+      # never stop explorer.exe / setup_explorer.exe from being produced. Its log is uploaded.
+      - name: Build comdlg32 (Windows 10 style file dialog, optional)
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          SRC=overlay-repo/overlay/dlls/comdlg32
+          DST=wine-src/dlls/comdlg32
+          if [ -d "$SRC" ]; then cp -rv "$SRC"/. "$DST"/ > /dev/null; fi
+          cd wine-src/build-pe
+          make -j"$(nproc)" dlls/comdlg32/i386-windows/comdlg32.dll dlls/comdlg32/x86_64-windows/comdlg32.dll 2>&1 | tee ../../build_comdlg32.log || \
+            make dlls/comdlg32/i386-windows/comdlg32.dll dlls/comdlg32/x86_64-windows/comdlg32.dll 2>&1 | tee -a ../../build_comdlg32.log
+
+      # win32u: PE side (win32u.dll, Windows 10 title bar buttons) AND the unix side win32u.so.
+      # They are a pair: Winlator crashes if the .dll is replaced without a matching .so.
+      - name: Build win32u.dll + win32u.so (optional)
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          SRC=overlay-repo/overlay/dlls/win32u
+          DST=wine-src/dlls/win32u
+          if [ -d "$SRC" ]; then cp -rv "$SRC"/. "$DST"/ > /dev/null; fi
+          cd wine-src/build-pe
+          SO=$(grep -o "dlls/win32u/[A-Za-z0-9_-]*unix[A-Za-z0-9_-]*/win32u\.so" Makefile | sort -u | head -1)
+          [ -z "$SO" ] && SO=$(grep -o "dlls/win32u/win32u\.so" Makefile | head -1)
+          echo "unix target: $SO"
+          make -j"$(nproc)" dlls/win32u/i386-windows/win32u.dll dlls/win32u/x86_64-windows/win32u.dll $SO 2>&1 | tee ../../build_win32u.log || \
+            make dlls/win32u/i386-windows/win32u.dll dlls/win32u/x86_64-windows/win32u.dll $SO 2>&1 | tee -a ../../build_win32u.log
+
+      # comctl32 (common controls 6.0, also in winsxs) and gdiplus (also in winsxs): your uploaded sources, unchanged.
+      - name: Build comctl32 + gdiplus (optional)
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          for d in comctl32 gdiplus; do
+            SRC=overlay-repo/overlay/dlls/$d
+            if [ -d "$SRC" ]; then cp -rv "$SRC"/. wine-src/dlls/$d/ > /dev/null; fi
+          done
+          cd wine-src/build-pe
+          T=""
+          for d in comctl32 gdiplus; do T="$T dlls/$d/i386-windows/$d.dll dlls/$d/x86_64-windows/$d.dll"; done
+          make -j"$(nproc)" $T 2>&1 | tee ../../build_winsxs.log || make $T 2>&1 | tee -a ../../build_winsxs.log
+
+      # Runs whether the steps above succeeded or failed.
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            configure.log
+            build.log
+            build_comdlg32.log
+            build_win32u.log
+            build_winsxs.log
+          if-no-files-found: warn
+
+      - name: Collect the built explorer.exe files
+        if: success()
+        run: |
+          set -e
+          mkdir -p dist
+          cp -v wine-src/build-pe/programs/explorer/i386-windows/explorer.exe   dist/explorer_i386.exe
+          cp -v wine-src/build-pe/programs/explorer/x86_64-windows/explorer.exe dist/explorer_x86_64.exe
+          cp -v wine-src/build-pe/dlls/comdlg32/i386-windows/comdlg32.dll   dist/comdlg32_i386.dll   || true
+          cp -v wine-src/build-pe/dlls/comdlg32/x86_64-windows/comdlg32.dll dist/comdlg32_x86_64.dll || true
+          cp -v wine-src/build-pe/dlls/win32u/i386-windows/win32u.dll   dist/win32u_i386.dll   || true
+          cp -v wine-src/build-pe/dlls/win32u/x86_64-windows/win32u.dll dist/win32u_x86_64.dll || true
+          SOF=$(find wine-src/build-pe/dlls/win32u -name win32u.so | grep -v i386 | head -1)
+          if [ -n "$SOF" ]; then cp -v "$SOF" dist/win32u_x86_64.so; else echo "::warning::win32u.so was not built - do not install win32u.dll alone"; fi
+          for d in comctl32 gdiplus; do
+            cp -v wine-src/build-pe/dlls/$d/i386-windows/$d.dll   dist/${d}_i386.dll   || true
+            cp -v wine-src/build-pe/dlls/$d/x86_64-windows/$d.dll dist/${d}_x86_64.dll || true
+          done
+          cp -v overlay-repo/install_custom_explorer.bat dist/ 2>/dev/null || true
+          ls -la dist
+
+      # Standalone mingw program (not part of the Wine tree). If it fails, the
+      # explorer.exe artifact is still uploaded.
+
+      # One folder per place the files belong, plus a check of every PE file: right CPU type and, for the
+      # DLLs, Wine's "builtin DLL" mark (without it the loader would treat the file as a native DLL).
+      - name: Make the manual copy folders and check every file
+        run: |
+          set -e
+          M=dist/manual
+          mkdir -p $M/windows/system32 $M/windows/syswow64 $M/opt_wine_lib_wine/x86_64-windows $M/opt_wine_lib_wine/i386-windows
+          for f in explorer.exe comdlg32.dll win32u.dll comctl32.dll gdiplus.dll; do
+            base="${f%.*}"; ext="${f##*.}"
+            if [ -s "dist/${base}_x86_64.${ext}" ]; then
+              cp "dist/${base}_x86_64.${ext}" "$M/windows/system32/$f"
+              cp "dist/${base}_x86_64.${ext}" "$M/opt_wine_lib_wine/x86_64-windows/$f"
+            fi
+            if [ -s "dist/${base}_i386.${ext}" ]; then
+              cp "dist/${base}_i386.${ext}" "$M/windows/syswow64/$f"
+              cp "dist/${base}_i386.${ext}" "$M/opt_wine_lib_wine/i386-windows/$f"
+            fi
+          done
+          mkdir -p $M/opt_wine_lib_wine/x86_64-unix
+          if [ -s dist/win32u_x86_64.so ]; then cp dist/win32u_x86_64.so $M/opt_wine_lib_wine/x86_64-unix/win32u.so; fi
+          cat > $M/README.txt <<'EOT'
+          Copy by hand (the Setup program does this for you, with backups and checks):
+            windows/system32            ->  C:\windows\system32            (64-bit files)
+            windows/syswow64            ->  C:\windows\syswow64            (32-bit files)
+            opt_wine_lib_wine/x86_64-windows -> Z:\opt\wine\lib\wine\x86_64-windows
+            opt_wine_lib_wine/i386-windows   -> Z:\opt\wine\lib\wine\i386-windows
+            opt_wine_lib_wine/x86_64-unix/win32u.so -> Z:\opt\wine\lib\wine\x86_64-unix   (ALWAYS together with win32u.dll)
+          Replace every file in BOTH the C:\windows folder and the Z:\opt\wine\lib\wine folder, or the old copy keeps loading.
+          win32u.dll and win32u.so are a pair: install both, or neither.
+          comctl32.dll and gdiplus.dll also exist as side-by-side copies in C:\windows\winsxs (x86_ = 32-bit, amd64_ = 64-bit):
+            *microsoft.windows.common-controls_6595b64144ccf1df_6.0.*   and   *microsoft.windows.gdiplus_6595b64144ccf1df_*
+          Keep the originals first (rename them to name.orig).
+          EOT
+          python3 - <<'PY' | tee dist/BUILD_REPORT.txt
+          import glob, hashlib, struct, os
+          bad = 0
+          for f in sorted(glob.glob("dist/*.exe") + glob.glob("dist/*.dll") + glob.glob("dist/*.so")):
+              d = open(f, "rb").read()
+              if d[:4] == b"\x7fELF":
+                  print("OK    %-38s ELF machine=%s %9d bytes  sha256 %s" % (f, hex(struct.unpack_from("<H", d, 18)[0]), len(d), hashlib.sha256(d).hexdigest()[:16])); continue
+              if len(d) < 0x1000 or d[:2] != b"MZ":
+                  print("SKIP (not a PE)   ", f, len(d)); continue
+              pe = struct.unpack_from("<I", d, 0x3c)[0]
+              mach = struct.unpack_from("<H", d, pe + 4)[0]
+              cpu = {0x14c: "i386", 0x8664: "x86_64"}.get(mach, hex(mach))
+              sig = b"Wine builtin DLL" in d[:0x200]
+              want = "i386" if "_i386" in f else ("x86_64" if "_x86_64" in f else cpu)
+              ok = (cpu == want) and (sig or f.endswith(".exe"))
+              if not ok: bad += 1
+              print("%-5s %-38s %-7s builtin-mark=%-5s %9d bytes  sha256 %s" % ("OK" if ok else "CHECK", f, cpu, sig, len(d), hashlib.sha256(d).hexdigest()[:16]))
+          print("files needing a look:", bad)
+          PY
+      - name: Build setup_explorer.exe (embeds both explorer builds)
+        if: success()
+        continue-on-error: true
+        run: |
+          set -e
+          mkdir -p setup-build
+          cp overlay-repo/setup/setup_explorer.c overlay-repo/setup/setup_explorer.rc setup-build/
+          cp dist/explorer_i386.exe dist/explorer_x86_64.exe setup-build/
+          for n in win32u_i386.dll win32u_x86_64.dll win32u_x86_64.so comctl32_i386.dll comctl32_x86_64.dll gdiplus_i386.dll gdiplus_x86_64.dll; do
+            if [ -s "dist/$n" ]; then cp "dist/$n" "setup-build/$n"
+            else printf 'placeholder: not built' > "setup-build/$n"; echo "::warning::$n was not built - setup will not install it"; fi
+          done
+          # the file dialog is optional too: a placeholder tells setup to skip it
+          for a in i386 x86_64; do
+            if [ -s "dist/comdlg32_$a.dll" ]; then cp "dist/comdlg32_$a.dll" "setup-build/comdlg32_$a.dll"
+            else printf 'placeholder: file dialog not built' > "setup-build/comdlg32_$a.dll"; echo "::warning::comdlg32_$a.dll was not built - setup will not install it"; fi
+          done
+          cd setup-build
+          for arch in x86_64 i686; do
+            tool="$arch-w64-mingw32"
+            "$tool-windres" -O coff -i setup_explorer.rc -o "res_$arch.o"
+            "$tool-gcc" -O2 -Wall -municode -mwindows -o "setup_$arch.exe" setup_explorer.c "res_$arch.o" \
+              -luser32 -lgdi32 -lmsimg32 -lcomctl32 -ladvapi32 -lkernel32
+          done
+          cp setup_x86_64.exe ../dist/setup_explorer.exe
+          cp setup_i686.exe   ../dist/setup_explorer_x86.exe
+          ls -la ../dist
+
+      - name: Check the Wine builtin marker (informational)
+        if: success()
+        run: |
+          for f in dist/explorer_i386.exe dist/explorer_x86_64.exe; do
+            if grep -aq "Wine builtin DLL" "$f"; then
+              echo "OK: $f carries the Wine builtin marker"
+            else
+              echo "::warning::$f has no 'Wine builtin DLL' marker - Wine may treat it as a native exe"
+            fi
+          done
+
+      - name: Upload explorer.exe
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: explorer-exe
+          path: dist/*
+          if-no-files-found: error

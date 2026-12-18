@@ -4,7 +4,7 @@ name: Build custom Wine explorer
 
 on:
   workflow_dispatch:
-  push:
+ # push:
     paths:
       - 'overlay/**'
       - 'setup/**'
@@ -98,9 +98,10 @@ jobs:
           PY
 
       - name: Build setup_explorer.exe (explorer only)
-        continue-on-error: true
         run: |
-          set -e
+          set -eo pipefail
+          mkdir -p dist
+          exec > >(tee setup.log) 2>&1
           mkdir setup-build
           cp overlay-repo/setup/setup_explorer.c overlay-repo/setup/setup_explorer.rc setup-build/
           cp dist/explorer_i386.exe dist/explorer_x86_64.exe setup-build/
@@ -114,10 +115,18 @@ jobs:
             tool="$arch-w64-mingw32"
             "$tool-windres" -O coff -i setup_explorer.rc -o "res_$arch.o"
             "$tool-gcc" -O2 -Wall -municode -mwindows -o "setup_$arch.exe" setup_explorer.c "res_$arch.o" \
-              -luser32 -lgdi32 -lmsimg32 -lcomctl32 -ladvapi32 -lkernel32
+              -luser32 -lgdi32 -lmsimg32 -lcomctl32 -lshlwapi -ladvapi32 -lkernel32
           done
           cp setup_x86_64.exe ../dist/setup_explorer.exe
           cp setup_i686.exe   ../dist/setup_explorer_x86.exe
+
+      - name: Upload setup log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: setup-log
+          path: setup.log
+          if-no-files-found: ignore
 
       - name: Upload explorer.exe
         uses: actions/upload-artifact@v4

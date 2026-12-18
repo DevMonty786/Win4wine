@@ -91,6 +91,7 @@ struct tb_settings
     BOOL     show_clock;
     BOOL     show_date;
     BOOL     show_desktop_btn;
+    BOOL     show_notif_btn;       /* notifications / quick actions button */
     BOOL     show_tray;
     int      separator;            /* 0 none, 1 thin, 2 medium, 3 bold */
 
@@ -101,6 +102,7 @@ struct tb_settings
     int      transparency;         /* 0..90 percent */
     BOOL     glass;                /* "liquid glass" */
     int      glass_blur;           /* 1..12 */
+    BOOL     show_behind;          /* transparent bar / Start panel shows the windows behind it, not only the wallpaper */
     COLORREF accent;               /* accent colour (Start highlight, tiles) */
     int      indicator_mode;       /* TB_IND_* */
     COLORREF indicator_color;
@@ -212,12 +214,14 @@ extern void     ui_canvas_free( struct ui_canvas *c );
 extern void     ui_fill( struct ui_canvas *c, const RECT *rc, COLORREF color, int alpha );
 extern void     ui_fill_gradient( struct ui_canvas *c, const RECT *rc, COLORREF color, int alpha0, int alpha1, BOOL vertical );
 extern void     ui_box_blur( struct ui_canvas *c, int radius );
+extern BOOL     ui_canvas_looks_blank( const struct ui_canvas *c );
 extern void     ui_blend_argb( struct ui_canvas *c, int x, int y, const DWORD *src, int sw, int sh );
 extern HICON    ui_file_icon( const WCHAR *path, BOOL large );
 extern BOOL     ui_load_image_argb( const WCHAR *file, int size, DWORD *out );
 extern void     ui_default_logo_argb( int size, COLORREF color, DWORD *out );
 extern BOOL     ui_choose_color( HWND owner, COLORREF *color );
 extern BOOL     ui_browse_file( HWND owner, WCHAR *path, int len, const WCHAR *filter );
+extern BOOL     ui_save_file( HWND owner, WCHAR *path, int len, const WCHAR *filter, const WCHAR *defext );
 extern void     ui_display_name( const WCHAR *path, WCHAR *out, int len );
 extern BOOL     ui_expand_path( const WCHAR *in, WCHAR *out, int len );
 extern BOOL     ui_window_exe_path( HWND hwnd, WCHAR *out, int len );

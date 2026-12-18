@@ -1054,11 +1054,26 @@ static void rebuild_glass( int x, int y )
     if (!ui_canvas_resize( &glass_cv, panel_w, panel_h )) return;
 
     SetRect( &all, 0, 0, panel_w, panel_h );
-    FillRect( glass_cv.dc, &all, GetSysColorBrush( COLOR_DESKTOP ) );
-    SetViewportOrgEx( glass_cv.dc, -x, -y, NULL );
-    PaintDesktop( glass_cv.dc );
-    SetViewportOrgEx( glass_cv.dc, 0, 0, NULL );
-    GdiFlush();
+    if (tb_cfg.show_behind && panel && !IsWindowVisible( panel ))
+    {
+        /* the panel is not on screen yet, so the screen under it shows the windows behind it */
+        HDC scr = GetDC( NULL );
+
+        if (scr)
+        {
+            BitBlt( glass_cv.dc, 0, 0, panel_w, panel_h, scr, x, y, SRCCOPY );
+            ReleaseDC( NULL, scr );
+            GdiFlush();
+        }
+    }
+    if (!tb_cfg.show_behind || !panel || IsWindowVisible( panel ) || ui_canvas_looks_blank( &glass_cv ))
+    {
+        FillRect( glass_cv.dc, &all, GetSysColorBrush( COLOR_DESKTOP ) );
+        SetViewportOrgEx( glass_cv.dc, -x, -y, NULL );
+        PaintDesktop( glass_cv.dc );
+        SetViewportOrgEx( glass_cv.dc, 0, 0, NULL );
+        GdiFlush();
+    }
 
     ui_box_blur( &glass_cv, max( 2, tb_cfg.glass_blur ));
     ui_fill( &glass_cv, &all, base, alpha );

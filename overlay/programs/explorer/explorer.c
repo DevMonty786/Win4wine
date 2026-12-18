@@ -7710,6 +7710,23 @@ static void blur_pass( const DWORD *src, DWORD *dst, int w, int h, int r, BOOL h
 }
 
 /* two iterations of a separable box blur ~ a cheap gaussian */
+/* TRUE if a screen capture returned nothing useful (all sampled pixels black / identical to the first) */
+BOOL ui_canvas_looks_blank( const struct ui_canvas *c )
+{
+    int ix, iy;
+    DWORD first;
+
+    if (!c || !c->bits || c->w <= 0 || c->h <= 0) return TRUE;
+    first = c->bits[0] & 0x00ffffff;
+    for (iy = 0; iy < 6; iy++)
+        for (ix = 0; ix < 6; ix++)
+        {
+            DWORD px = c->bits[(size_t)(c->h - 1) * iy / 5 * c->w + (c->w - 1) * ix / 5] & 0x00ffffff;
+            if (px != first) return FALSE;
+        }
+    return first == 0;
+}
+
 void ui_box_blur( struct ui_canvas *c, int radius )
 {
     DWORD *tmp;
@@ -8410,6 +8427,33 @@ BOOL ui_choose_color( HWND owner, COLORREF *color )
     return ok;
 }
 
+BOOL ui_save_file( HWND owner, WCHAR *path, int len, const WCHAR *filter, const WCHAR *defext )
+{
+    BOOL (WINAPI *pGetSaveFileNameW)( LPOPENFILENAMEW );
+    HMODULE lib;
+    OPENFILENAMEW ofn;
+    BOOL ok;
+
+    if (!(lib = LoadLibraryW( L"comdlg32.dll" ))) return FALSE;
+    pGetSaveFileNameW = (void *)GetProcAddress( lib, "GetSaveFileNameW" );
+    if (!pGetSaveFileNameW)
+    {
+        FreeLibrary( lib );
+        return FALSE;
+    }
+    memset( &ofn, 0, sizeof(ofn) );
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = len;
+    ofn.lpstrDefExt = defext;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    ok = pGetSaveFileNameW( &ofn );
+    FreeLibrary( lib );
+    return ok;
+}
+
 BOOL ui_browse_file( HWND owner, WCHAR *path, int len, const WCHAR *filter )
 {
     BOOL (WINAPI *pGetOpenFileNameW)( LPOPENFILENAMEW );
@@ -8802,6 +8846,7 @@ BOOL ui_menu_handle( UINT msg, LPARAM lp, LRESULT *result )
                 ReleaseDC( NULL, hdc );
             }
             m->itemWidth = ui_scale( 48 ) + size.cx + ui_scale( d->popup ? 28 : 18 );
+            if (wcschr( d->text, '\t' )) m->itemWidth += ui_scale( 24 );     /* gap before the shortcut text */
             m->itemHeight = ui_scale( 34 );
         }
         *result = TRUE;
@@ -8814,44 +8859,85 @@ BOOL ui_menu_handle( UINT msg, LPARAM lp, LRESULT *result )
         BOOL dark = menu_is_dark(), hot = (di->itemState & ODS_SELECTED) && !(di->itemState & ODS_GRAYED);
         COLORREF bg = dark ? RGB(43,43,43) : RGB(255,255,255);
         COLORREF fg = dark ? RGB(255,255,255) : RGB(0,0,0);
-        COLORREF hl = dark ? RGB(70,70,70) : RGB(222,222,222);
-        HBRUSH brush;
-        RECT rc = di->rcItem;
-        int cy = (rc.top + rc.bottom) / 2;
+        COLORREF hl = dark ? RGB(72,72,72) : RGB(224,224,224);
+        int w = di->rcItem.right - di->rcItem.left, h = di->rcItem.bottom - di->rcItem.top;
+        RECT rc = { 0, 0, w, h }, tr;
+        int cy = h / 2;
         HGDIOBJ old_font;
+        HDC dc;
+        HBITMAP bmp, old_bmp;
+        HBRUSH brush;
+        const WCHAR *tab;
 
-        if (di->CtlType != ODT_MENU || !d) return FALSE;
+        if (di->CtlType != ODT_MENU || !d || w <= 0 || h <= 0) return FALSE;
         if (!menu_font) menu_font = ui_create_font( ui_scale( 13 ), FW_NORMAL );
 
-        brush = CreateSolidBrush( hot ? hl : bg );
-        FillRect( di->hDC, &rc, brush );
+        /* everything is drawn off-screen first and copied in one go: no flicker while the highlight moves */
+        dc = CreateCompatibleDC( di->hDC );
+        bmp = CreateCompatibleBitmap( di->hDC, w, h );
+        old_bmp = SelectObject( dc, bmp );
+
+        brush = CreateSolidBrush( bg );
+        FillRect( dc, &rc, brush );
         DeleteObject( brush );
 
         if (d->sep)
         {
-            HPEN pen = CreatePen( PS_SOLID, 1, dark ? RGB(90,90,90) : RGB(210,210,210) );
-            HGDIOBJ old = SelectObject( di->hDC, pen );
+            HPEN pen = CreatePen( PS_SOLID, 1, dark ? RGB(80,80,80) : RGB(218,218,218) );
+            HGDIOBJ old = SelectObject( dc, pen );
 
-            MoveToEx( di->hDC, rc.left + ui_scale( 44 ), cy, NULL );
-            LineTo( di->hDC, rc.right - ui_scale( 8 ), cy );
-            SelectObject( di->hDC, old );
+            MoveToEx( dc, ui_scale( 12 ), cy, NULL );
+            LineTo( dc, w - ui_scale( 12 ), cy );
+            SelectObject( dc, old );
             DeleteObject( pen );
+            BitBlt( di->hDC, di->rcItem.left, di->rcItem.top, w, h, dc, 0, 0, SRCCOPY );
+            SelectObject( dc, old_bmp );
+            DeleteObject( bmp );
+            DeleteDC( dc );
             *result = TRUE;
             return TRUE;
         }
 
-        if (d->disabled) fg = dark ? RGB(130,130,130) : RGB(160,160,160);
-        if (d->checked) ui_draw_glyph( di->hDC, GLYPH_CHECK, rc.left + ui_scale( 22 ), cy, ui_scale( 16 ), fg );
-        else if (d->glyph != GLYPH_NONE) ui_draw_glyph( di->hDC, d->glyph, rc.left + ui_scale( 22 ), cy, ui_scale( 16 ), fg );
+        if (hot)                                           /* rounded highlight, inset from the edges */
+        {
+            HBRUSH hb = CreateSolidBrush( hl ), ob;
+            HPEN op = SelectObject( dc, GetStockObject( NULL_PEN ) );
 
-        old_font = SelectObject( di->hDC, menu_font );
-        SetBkMode( di->hDC, TRANSPARENT );
-        SetTextColor( di->hDC, fg );
-        rc.left += ui_scale( 44 );
-        rc.right -= ui_scale( d->popup ? 26 : 10 );
-        DrawTextW( di->hDC, d->text, -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS );
-        SelectObject( di->hDC, old_font );
-        if (d->popup) ui_draw_glyph( di->hDC, GLYPH_RIGHT, di->rcItem.right - ui_scale( 14 ), cy, ui_scale( 16 ), fg );
+            ob = SelectObject( dc, hb );
+            RoundRect( dc, ui_scale( 4 ), ui_scale( 1 ), w - ui_scale( 4 ) + 1, h - ui_scale( 1 ) + 1, ui_scale( 8 ), ui_scale( 8 ) );
+            SelectObject( dc, ob );
+            SelectObject( dc, op );
+            DeleteObject( hb );
+        }
+
+        if (d->disabled) fg = dark ? RGB(130,130,130) : RGB(160,160,160);
+        if (d->checked) ui_draw_glyph( dc, GLYPH_CHECK, ui_scale( 22 ), cy, ui_scale( 16 ), fg );
+        else if (d->glyph != GLYPH_NONE) ui_draw_glyph( dc, d->glyph, ui_scale( 22 ), cy, ui_scale( 16 ), fg );
+
+        old_font = SelectObject( dc, menu_font );
+        SetBkMode( dc, TRANSPARENT );
+        SetTextColor( dc, fg );
+        tr = rc;
+        tr.left += ui_scale( 44 );
+        tr.right -= ui_scale( d->popup ? 26 : 12 );
+        tab = wcschr( d->text, '\t' );
+        if (tab)                                           /* "Text<TAB>Ctrl+X": shortcut is right-aligned and dimmed */
+        {
+            RECT sr = tr;
+
+            SetTextColor( dc, d->disabled ? fg : ui_blend( fg, bg, 40 ) );
+            DrawTextW( dc, tab + 1, -1, &sr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX );
+            SetTextColor( dc, fg );
+            DrawTextW( dc, d->text, (int)(tab - d->text), &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS );
+        }
+        else DrawTextW( dc, d->text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS );
+        SelectObject( dc, old_font );
+        if (d->popup) ui_draw_glyph( dc, GLYPH_RIGHT, w - ui_scale( 14 ), cy, ui_scale( 16 ), fg );
+
+        BitBlt( di->hDC, di->rcItem.left, di->rcItem.top, w, h, dc, 0, 0, SRCCOPY );
+        SelectObject( dc, old_bmp );
+        DeleteObject( bmp );
+        DeleteDC( dc );
         *result = TRUE;
         return TRUE;
     }

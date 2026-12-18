@@ -64,6 +64,8 @@ struct launcher
     WCHAR  image[MAX_PATH];    /* picture chosen by the user instead of the shortcut's icon */
     DWORD *argb;               /* that picture at argb_size x argb_size */
     int    argb_size;
+    BOOL   sel;                /* part of the current selection */
+    int    ox, oy;             /* position when a drag / rubber-band started */
 };
 
 static WCHAR *desktop_folder;
@@ -232,6 +234,16 @@ static void desktopshellbrowserwindow_init(void);
 #define ID_DT_RESETPOS    2431
 #define ID_DT_REFRESH     2432
 #define ID_DT_NEWAPP      2436
+#define ID_DT_SELECTALL   2437
+#define ID_DT_SORT_NAME   2438
+#define ID_DT_SORT_TYPE   2439
+#define ID_DT_SORT_DATE   2440
+#define ID_DT_SHOWICONS   2441
+#define ID_DT_BACKUP      2442
+#define ID_DT_RESTORE     2443
+#define ID_DI_DELETE      2403
+#define ID_DI_PROPS       2404
+#define ID_DI_LOCATION    2405
 #define ID_DT_WALLPAPER   2433
 #define ID_DT_PERSONALIZE 2434
 #define ID_DT_TASKBAR     2435
@@ -244,6 +256,13 @@ static BOOL desk_snap = TRUE;
 static struct launcher *selected_launcher, *drag_launcher;
 static BOOL dragging_launcher;
 static POINT drag_start, drag_grab;
+static BOOL banding, band_add;                /* rubber-band (drag-box) selection */
+static POINT band_start, band_cur;
+static BOOL desk_show_icons = TRUE;
+static void eb_ui_backup( HWND owner );
+static void eb_ui_restore( HWND owner );
+static void forget_pictures(void);
+static void relayout_launchers(void);
 static struct ui_canvas desk_canvas;
 
 static int launcher_isize( const struct launcher *l )
@@ -279,6 +298,7 @@ static struct launcher *launcher_from_point( int x, int y )
 {
     int i;
 
+    if (!desk_show_icons) return NULL;
     for (i = (int)nb_launchers - 1; i >= 0; i--)          /* the one drawn last is on top */
     {
         RECT icon, title;
@@ -419,7 +439,7 @@ static void draw_launchers( HDC hdc, RECT update_rect )
     SystemParametersInfoW( SPI_GETICONTITLELOGFONT, sizeof(lf), &lf, 0 );
     font = SelectObject( hdc, CreateFontIndirectW( &lf ) );
 
-    for (i = 0; i < nb_launchers; i++)
+    for (i = 0; desk_show_icons && i < nb_launchers; i++)
     {
         struct launcher *l = launchers[i];
         RECT dummy, icon, title, bounds;
@@ -429,7 +449,7 @@ static void draw_launchers( HDC hdc, RECT update_rect )
         get_launcher_bounds( l, &bounds );
         if (!IntersectRect( &dummy, &bounds, &update_rect )) continue;
 
-        if (l == selected_launcher) blend_on_dc( hdc, &bounds, 0, RGB(0,120,215), 80, NULL, 0 );
+        if (l->sel) blend_on_dc( hdc, &bounds, 0, RGB(0,120,215), l == selected_launcher ? 95 : 80, NULL, 0 );
 
         if ((pic = launcher_picture( l ))) blend_on_dc( hdc, &icon, 1, 0, 0, pic, l->argb_size );
         else DrawIconEx( hdc, icon.left, icon.top, l->icon, launcher_isize( l ), launcher_isize( l ), 0, 0, DI_NORMAL );
@@ -582,6 +602,7 @@ error:
 static void free_launcher( struct launcher *launcher )
 {
     if (launcher == selected_launcher) selected_launcher = NULL;
+    launcher->sel = FALSE;
     if (launcher == drag_launcher) drag_launcher = NULL;
     free( launcher->argb );
     DestroyIcon( launcher->icon );
@@ -795,6 +816,7 @@ static void initialize_launchers( HWND hwnd )
     desk_default_size = read_desktop_dword( L"DeskIconSize", 0 );
     if (desk_default_size != 0 && (desk_default_size < 16 || desk_default_size > 256)) desk_default_size = 0;
     desk_snap = read_desktop_dword( L"DeskSnap", 1 ) != 0;
+    desk_show_icons = read_desktop_dword( L"DeskShowIcons", 1 ) != 0;
     compute_launcher_metrics( hwnd );
     if (!launcher_size) return;
 
@@ -1017,12 +1039,147 @@ static void invalidate_launcher( HWND hwnd, const struct launcher *l )
     InvalidateRect( hwnd, &r, TRUE );
 }
 
+/* select only l (or nothing if l is NULL) */
 static void select_launcher( HWND hwnd, struct launcher *l )
 {
-    if (l == selected_launcher) return;
-    invalidate_launcher( hwnd, selected_launcher );
+    unsigned int i;
+
+    for (i = 0; i < nb_launchers; i++)
+        if (launchers[i]->sel && launchers[i] != l)
+        {
+            launchers[i]->sel = FALSE;
+            invalidate_launcher( hwnd, launchers[i] );
+        }
+    if (l && !l->sel)
+    {
+        l->sel = TRUE;
+        invalidate_launcher( hwnd, l );
+    }
     selected_launcher = l;
-    invalidate_launcher( hwnd, l );
+}
+
+static int count_selected(void)
+{
+    unsigned int i;
+    int n = 0;
+
+    for (i = 0; i < nb_launchers; i++) if (launchers[i]->sel) n++;
+    return n;
+}
+
+static void select_all_launchers( HWND hwnd )
+{
+    unsigned int i;
+
+    for (i = 0; i < nb_launchers; i++)
+        if (!launchers[i]->sel) { launchers[i]->sel = TRUE; invalidate_launcher( hwnd, launchers[i] ); }
+}
+
+static void open_selected( void )
+{
+    unsigned int i;
+
+    for (i = 0; i < nb_launchers; i++)
+        if (launchers[i]->sel) ShellExecuteW( NULL, L"open", launchers[i]->path, NULL, NULL, SW_SHOWNORMAL );
+}
+
+/* delete the selected shortcuts (to the recycle bin when Wine has one); the folder watcher removes the icons */
+static void delete_selected( HWND hwnd )
+{
+    unsigned int i;
+    size_t total = 1, pos = 0;
+    WCHAR *list;
+    SHFILEOPSTRUCTW op;
+
+    for (i = 0; i < nb_launchers; i++)
+        if (launchers[i]->sel) total += lstrlenW( launchers[i]->path ) + 1;
+    if (total == 1 || !(list = calloc( total + 1, sizeof(WCHAR) ))) return;
+    for (i = 0; i < nb_launchers; i++)
+        if (launchers[i]->sel)
+        {
+            lstrcpyW( list + pos, launchers[i]->path );
+            pos += lstrlenW( launchers[i]->path ) + 1;
+        }
+    memset( &op, 0, sizeof(op) );
+    op.hwnd = hwnd;
+    op.wFunc = FO_DELETE;
+    op.pFrom = list;
+    op.fFlags = FOF_ALLOWUNDO;
+    SHFileOperationW( &op );
+    free( list );
+    selected_launcher = NULL;
+}
+
+static int sort_mode;                         /* 1 name, 2 type, 3 date modified */
+
+static const WCHAR *path_ext( const WCHAR *path )
+{
+    const WCHAR *dot = wcsrchr( path, '.' );
+    return dot ? dot : L"";
+}
+
+static int compare_launchers( const void *pa, const void *pb )
+{
+    const struct launcher *a = *(struct launcher * const *)pa, *b = *(struct launcher * const *)pb;
+    int r = 0;
+
+    if (sort_mode == 3)
+    {
+        WIN32_FILE_ATTRIBUTE_DATA da = {0}, db = {0};
+
+        GetFileAttributesExW( a->path, GetFileExInfoStandard, &da );
+        GetFileAttributesExW( b->path, GetFileExInfoStandard, &db );
+        r = CompareFileTime( &db.ftLastWriteTime, &da.ftLastWriteTime );      /* newest first */
+    }
+    if (!r && sort_mode == 2) r = lstrcmpiW( path_ext( a->path ), path_ext( b->path ));
+    if (!r) r = lstrcmpiW( a->title, b->title );
+    return r;
+}
+
+static void sort_launchers( HWND hwnd, int mode )
+{
+    unsigned int i;
+
+    if (nb_launchers < 2) return;
+    sort_mode = mode;
+    qsort( launchers, nb_launchers, sizeof(*launchers), compare_launchers );
+    for (i = 0; i < nb_launchers; i++)
+    {
+        launchers[i]->placed = FALSE;
+        save_launcher_prefs( launchers[i] );
+    }
+    relayout_launchers();
+    InvalidateRect( hwnd, NULL, TRUE );
+}
+
+static void get_band_rect( RECT *r )
+{
+    r->left = min( band_start.x, band_cur.x );
+    r->right = max( band_start.x, band_cur.x ) + 1;
+    r->top = min( band_start.y, band_cur.y );
+    r->bottom = max( band_start.y, band_cur.y ) + 1;
+}
+
+/* update which icons the drag box touches */
+static void update_band_selection( HWND hwnd )
+{
+    RECT band, bounds, dummy;
+    unsigned int i;
+
+    get_band_rect( &band );
+    for (i = 0; i < nb_launchers; i++)
+    {
+        BOOL now;
+
+        get_launcher_bounds( launchers[i], &bounds );
+        InflateRect( &bounds, -4, -4 );               /* the box must really touch the icon or its title */
+        now = IntersectRect( &dummy, &band, &bounds ) || (band_add && launchers[i]->ox);
+        if (now != launchers[i]->sel)
+        {
+            launchers[i]->sel = now;
+            invalidate_launcher( hwnd, launchers[i] );
+        }
+    }
 }
 
 static void forget_pictures(void)
@@ -1082,21 +1239,46 @@ static void show_icon_menu( HWND hwnd, struct launcher *l, int x, int y )
 {
     HMENU menu = CreatePopupMenu(), size = CreatePopupMenu();
     int i, cmd;
+    BOOL many = count_selected() > 1;
 
     for (i = 0; i < (int)ARRAY_SIZE(icon_sizes); i++)
         AppendMenuW( size, MF_STRING | (l->size == icon_sizes[i] ? MF_CHECKED : 0), ID_DI_SIZE_BASE + i, icon_size_names[i] );
     AppendMenuW( size, MF_STRING | (l->size == 0 ? MF_CHECKED : 0), ID_DI_SIZE_BASE + ARRAY_SIZE(icon_sizes), L"Default size" );
 
-    AppendMenuW( menu, MF_STRING, ID_DI_OPEN, L"Open" );
+    AppendMenuW( menu, MF_STRING, ID_DI_OPEN, many ? L"Open all selected" : L"Open" );
+    if (!many) AppendMenuW( menu, MF_STRING, ID_DI_LOCATION, L"Open file location" );
     AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
-    AppendMenuW( menu, MF_STRING, ID_DI_CHANGE, L"Change icon picture..." );
-    AppendMenuW( menu, MF_STRING | (l->image[0] ? 0 : MF_GRAYED), ID_DI_RESET, L"Use the original icon" );
-    AppendMenuW( menu, MF_POPUP, (UINT_PTR)size, L"Icon size" );
+    if (!many)
+    {
+        AppendMenuW( menu, MF_STRING, ID_DI_CHANGE, L"Change icon picture..." );
+        AppendMenuW( menu, MF_STRING | (l->image[0] ? 0 : MF_GRAYED), ID_DI_RESET, L"Use the original icon" );
+        AppendMenuW( menu, MF_POPUP, (UINT_PTR)size, L"Icon size" );
+        AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
+    }
+    AppendMenuW( menu, MF_STRING, ID_DI_DELETE, many ? L"Delete selected" : L"Delete" );
+    if (!many) AppendMenuW( menu, MF_STRING, ID_DI_PROPS, L"Properties" );
 
     cmd = ui_track_menu( menu, TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, x, y, hwnd );
     DestroyMenu( menu );
 
-    if (cmd == ID_DI_OPEN) ShellExecuteW( NULL, L"open", l->path, NULL, NULL, 0 );
+    if (cmd == ID_DI_OPEN) open_selected();
+    else if (cmd == ID_DI_DELETE) delete_selected( hwnd );
+    else if (cmd == ID_DI_LOCATION)
+    {
+        WCHAR args[MAX_PATH + 16];
+        wsprintfW( args, L"/select,\"%s\"", l->path );
+        ShellExecuteW( NULL, L"open", L"explorer.exe", args, NULL, SW_SHOWNORMAL );
+    }
+    else if (cmd == ID_DI_PROPS)
+    {
+        SHELLEXECUTEINFOW sei = { sizeof(sei) };
+        sei.fMask = SEE_MASK_INVOKEIDLIST;
+        sei.hwnd = hwnd;
+        sei.lpVerb = L"properties";
+        sei.lpFile = l->path;
+        sei.nShow = SW_SHOWNORMAL;
+        ShellExecuteExW( &sei );
+    }
     else if (cmd == ID_DI_CHANGE)
     {
         static const WCHAR filter[] = L"Pictures, icons and programs\0*.ico;*.bmp;*.png;*.jpg;*.jpeg;*.gif;*.exe;*.dll\0All files (*.*)\0*.*\0\0";
@@ -1133,14 +1315,21 @@ static void show_icon_menu( HWND hwnd, struct launcher *l, int x, int y )
 
 static void show_desktop_menu( HWND hwnd, int x, int y )
 {
-    HMENU menu = CreatePopupMenu(), view = CreatePopupMenu();
+    HMENU menu = CreatePopupMenu(), view = CreatePopupMenu(), sort = CreatePopupMenu();
     int i, cmd;
+
+    AppendMenuW( sort, MF_STRING, ID_DT_SORT_NAME, L"Name" );
+    AppendMenuW( sort, MF_STRING, ID_DT_SORT_TYPE, L"Item type" );
+    AppendMenuW( sort, MF_STRING, ID_DT_SORT_DATE, L"Date modified" );
 
     for (i = 0; i < (int)ARRAY_SIZE(icon_sizes); i++)
         AppendMenuW( view, MF_STRING | (desk_default_size == icon_sizes[i] ? MF_CHECKED : 0), ID_DT_SIZE_BASE + i, icon_size_names[i] );
     AppendMenuW( view, MF_STRING | (desk_default_size == 0 ? MF_CHECKED : 0), ID_DT_SIZE_BASE + ARRAY_SIZE(icon_sizes), L"System default" );
 
     AppendMenuW( menu, MF_POPUP, (UINT_PTR)view, L"View (icon size)" );
+    AppendMenuW( menu, MF_POPUP, (UINT_PTR)sort, L"Sort by" );
+    AppendMenuW( menu, MF_STRING | (desk_show_icons ? MF_CHECKED : 0), ID_DT_SHOWICONS, L"Show desktop icons" );
+    AppendMenuW( menu, MF_STRING, ID_DT_SELECTALL, L"Select all\tCtrl+A" );
     AppendMenuW( menu, MF_STRING | (desk_snap ? MF_CHECKED : 0), ID_DT_SNAP, L"Align icons to grid" );
     AppendMenuW( menu, MF_STRING, ID_DT_RESETPOS, L"Reset icon positions" );
     AppendMenuW( menu, MF_STRING, ID_DT_NEWAPP, L"New app shortcut (any program or picture)..." );
@@ -1149,6 +1338,9 @@ static void show_desktop_menu( HWND hwnd, int x, int y )
     AppendMenuW( menu, MF_STRING, ID_DT_WALLPAPER, L"Change wallpaper..." );
     AppendMenuW( menu, MF_STRING, ID_DT_PERSONALIZE, L"Personalize" );
     AppendMenuW( menu, MF_STRING, ID_DT_TASKBAR, L"Taskbar settings" );
+    AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
+    AppendMenuW( menu, MF_STRING, ID_DT_BACKUP, L"Back up all settings (.eb)..." );
+    AppendMenuW( menu, MF_STRING, ID_DT_RESTORE, L"Restore settings from a backup (.eb)..." );
 
     cmd = ui_track_menu( menu, TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, x, y, hwnd );
     DestroyMenu( menu );
@@ -1164,6 +1356,15 @@ static void show_desktop_menu( HWND hwnd, int x, int y )
     }
     switch (cmd)
     {
+    case ID_DT_SORT_NAME: sort_launchers( hwnd, 1 ); break;
+    case ID_DT_SORT_TYPE: sort_launchers( hwnd, 2 ); break;
+    case ID_DT_SORT_DATE: sort_launchers( hwnd, 3 ); break;
+    case ID_DT_SELECTALL: select_all_launchers( hwnd ); break;
+    case ID_DT_SHOWICONS:
+        desk_show_icons = !desk_show_icons;
+        write_desktop_dword( L"DeskShowIcons", desk_show_icons );
+        InvalidateRect( hwnd, NULL, TRUE );
+        break;
     case ID_DT_SNAP:
         desk_snap = !desk_snap;
         tb_cfg.desk_snap = desk_snap;
@@ -1193,6 +1394,8 @@ static void show_desktop_menu( HWND hwnd, int x, int y )
     case ID_DT_TASKBAR:
         show_settings_window( hwnd, SETTINGS_PAGE_TASKBAR );
         break;
+    case ID_DT_BACKUP:  eb_ui_backup( hwnd ); break;
+    case ID_DT_RESTORE: eb_ui_restore( hwnd ); break;
     }
 }
 
@@ -1224,8 +1427,7 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
         return HTCLIENT;
 
     case WM_ERASEBKGND:
-        if (!using_root && !nogui) PaintDesktop( (HDC)wp );
-        return TRUE;
+        return TRUE;                          /* WM_PAINT draws wallpaper + icons in one off-screen pass (no flicker) */
 
     case WM_SETTINGCHANGE:
         if (wp == SPI_SETDESKWALLPAPER)
@@ -1252,20 +1454,56 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
         {
             int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
             struct launcher *l = launcher_from_point( x, y );
+            BOOL ctrl = GetKeyState( VK_CONTROL ) & 0x8000, shift = GetKeyState( VK_SHIFT ) & 0x8000;
+            unsigned int i;
 
-            select_launcher( hwnd, l );
-            if (l)                                         /* may become a drag */
+            SetFocus( hwnd );
+            if (l && ctrl)                                 /* Ctrl+click toggles one icon */
             {
+                l->sel = !l->sel;
+                selected_launcher = l;
+                invalidate_launcher( hwnd, l );
+                return 0;
+            }
+            if (l)
+            {
+                if (!l->sel) select_launcher( hwnd, l );   /* keep a multi-selection so it can be dragged */
+                else selected_launcher = l;
                 drag_launcher = l;
                 dragging_launcher = FALSE;
                 drag_start.x = x;  drag_start.y = y;
                 drag_grab.x = x - l->x;  drag_grab.y = y - l->y;
+                for (i = 0; i < nb_launchers; i++) { launchers[i]->ox = launchers[i]->x; launchers[i]->oy = launchers[i]->y; }
+                SetCapture( hwnd );
+            }
+            else                                           /* empty space: start a drag box */
+            {
+                band_add = ctrl || shift;
+                if (!band_add) select_launcher( hwnd, NULL );
+                for (i = 0; i < nb_launchers; i++) launchers[i]->ox = launchers[i]->sel;   /* selection before the box */
+                banding = TRUE;
+                band_start.x = band_cur.x = x;
+                band_start.y = band_cur.y = y;
                 SetCapture( hwnd );
             }
         }
         return 0;
 
     case WM_MOUSEMOVE:
+        if (banding)
+        {
+            RECT before, after;
+
+            get_band_rect( &before );
+            band_cur.x = (short)LOWORD(lp);
+            band_cur.y = (short)HIWORD(lp);
+            get_band_rect( &after );
+            update_band_selection( hwnd );
+            UnionRect( &before, &before, &after );
+            InflateRect( &before, 2, 2 );
+            InvalidateRect( hwnd, &before, TRUE );
+            return 0;
+        }
         if (drag_launcher)
         {
             int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
@@ -1273,13 +1511,20 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
             if (!dragging_launcher && (abs( x - drag_start.x ) > 4 || abs( y - drag_start.y ) > 4)) dragging_launcher = TRUE;
             if (dragging_launcher)
             {
-                int nx = x - drag_grab.x, ny = y - drag_grab.y;
+                int dx = x - drag_start.x, dy = y - drag_start.y;
                 int maxx = max( 0, desktop_width - launcher_size ), maxy = max( 0, GetSystemMetrics( SM_CYSCREEN ) - launcher_size );
+                unsigned int i;
 
-                invalidate_launcher( hwnd, drag_launcher );
-                drag_launcher->x = max( 0, min( maxx, nx ));
-                drag_launcher->y = max( 0, min( maxy, ny ));
-                invalidate_launcher( hwnd, drag_launcher );
+                for (i = 0; i < nb_launchers; i++)         /* the whole selection moves together */
+                {
+                    struct launcher *m = launchers[i];
+
+                    if (!m->sel) continue;
+                    invalidate_launcher( hwnd, m );
+                    m->x = max( 0, min( maxx, m->ox + dx ));
+                    m->y = max( 0, min( maxy, m->oy + dy ));
+                    invalidate_launcher( hwnd, m );
+                }
                 UpdateWindow( hwnd );
             }
             return 0;
@@ -1287,22 +1532,39 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
         break;
 
     case WM_LBUTTONUP:
+        if (banding)
+        {
+            RECT r;
+
+            get_band_rect( &r );
+            banding = FALSE;
+            ReleaseCapture();
+            InflateRect( &r, 2, 2 );
+            InvalidateRect( hwnd, &r, TRUE );
+            return 0;
+        }
         if (drag_launcher)
         {
             struct launcher *l = drag_launcher;
             BOOL moved = dragging_launcher;
+            unsigned int i;
 
             drag_launcher = NULL;
             dragging_launcher = FALSE;
             ReleaseCapture();
             if (moved)
             {
-                if (desk_snap) snap_launcher( l );
-                l->placed = TRUE;
-                save_launcher_prefs( l );
+                for (i = 0; i < nb_launchers; i++)
+                {
+                    if (!launchers[i]->sel) continue;
+                    if (desk_snap) snap_launcher( launchers[i] );
+                    launchers[i]->placed = TRUE;
+                    save_launcher_prefs( launchers[i] );
+                }
                 relayout_launchers();
                 InvalidateRect( hwnd, NULL, TRUE );
             }
+            else if (!(GetKeyState( VK_CONTROL ) & 0x8000)) select_launcher( hwnd, l );   /* plain click: just this one */
             return 0;
         }
         break;
@@ -1310,6 +1572,20 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
     case WM_CAPTURECHANGED:
         drag_launcher = NULL;
         dragging_launcher = FALSE;
+        if (banding) { banding = FALSE; InvalidateRect( hwnd, NULL, TRUE ); }
+        break;
+
+    case WM_KEYDOWN:
+        if (!using_root && !nogui)
+        {
+            BOOL ctrl = GetKeyState( VK_CONTROL ) & 0x8000;
+
+            if (ctrl && wp == 'A') { select_all_launchers( hwnd ); return 0; }
+            if (wp == VK_DELETE) { delete_selected( hwnd ); return 0; }
+            if (wp == VK_RETURN) { open_selected(); return 0; }
+            if (wp == VK_F5) { refresh_desktop_icons( hwnd, FALSE ); return 0; }
+            if (wp == VK_ESCAPE) { select_launcher( hwnd, NULL ); return 0; }
+        }
         break;
 
     case WM_RBUTTONUP:
@@ -1318,7 +1594,8 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
             POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
             struct launcher *l = launcher_from_point( pt.x, pt.y );
 
-            select_launcher( hwnd, l );
+            SetFocus( hwnd );
+            if (!l || !l->sel) select_launcher( hwnd, l );       /* right-click inside a selection keeps it */
             ClientToScreen( hwnd, &pt );
             if (l) show_icon_menu( hwnd, l, pt.x, pt.y );
             else show_desktop_menu( hwnd, pt.x, pt.y );
@@ -1356,10 +1633,38 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
         {
             PAINTSTRUCT ps;
             BeginPaint( hwnd, &ps );
-            if (!using_root && !nogui)
+            if (using_root || nogui) PaintDesktop( ps.hdc );
+            else
             {
-                PaintDesktop( ps.hdc );
-                draw_launchers( ps.hdc, ps.rcPaint );
+                int w = ps.rcPaint.right - ps.rcPaint.left, h = ps.rcPaint.bottom - ps.rcPaint.top;
+                HDC mem = w > 0 && h > 0 ? CreateCompatibleDC( ps.hdc ) : NULL;
+                HBITMAP bmp = mem ? CreateCompatibleBitmap( ps.hdc, w, h ) : NULL;
+                HDC dc = ps.hdc;
+                HGDIOBJ old_bmp = NULL;
+
+                if (mem && bmp)                    /* draw off-screen, copy once */
+                {
+                    old_bmp = SelectObject( mem, bmp );
+                    SetViewportOrgEx( mem, -ps.rcPaint.left, -ps.rcPaint.top, NULL );
+                    dc = mem;
+                }
+                PaintDesktop( dc );
+                draw_launchers( dc, ps.rcPaint );
+                if (banding)
+                {
+                    RECT r, dummy;
+
+                    get_band_rect( &r );
+                    if (IntersectRect( &dummy, &r, &ps.rcPaint )) blend_on_dc( dc, &r, 0, RGB(0,120,215), 70, NULL, 0 );
+                }
+                if (dc == mem)
+                {
+                    SetViewportOrgEx( mem, 0, 0, NULL );
+                    BitBlt( ps.hdc, ps.rcPaint.left, ps.rcPaint.top, w, h, mem, 0, 0, SRCCOPY );
+                    SelectObject( mem, old_bmp );
+                }
+                if (bmp) DeleteObject( bmp );
+                if (mem) DeleteDC( mem );
             }
             EndPaint( hwnd, &ps );
         }
@@ -3270,6 +3575,7 @@ void tb_settings_defaults(void)
     tb_cfg.show_clock           = TRUE;
     tb_cfg.show_date            = TRUE;
     tb_cfg.show_desktop_btn     = TRUE;
+    tb_cfg.show_notif_btn       = TRUE;
     tb_cfg.show_tray            = TRUE;
     tb_cfg.separator            = 1;
 
@@ -3279,6 +3585,7 @@ void tb_settings_defaults(void)
     tb_cfg.transparency         = 0;
     tb_cfg.glass                = FALSE;
     tb_cfg.glass_blur           = 6;
+    tb_cfg.show_behind          = FALSE;
     tb_cfg.accent               = WIN10_ACCENT;
     tb_cfg.indicator_mode       = TB_IND_CUSTOM;
     tb_cfg.indicator_color      = WIN10_ACCENT;
@@ -3355,6 +3662,7 @@ static void apply_safe_mode(void)
     tb_safe_mode = TRUE;
     tb_cfg.glass          = FALSE;
     tb_cfg.sp_glass       = FALSE;
+    tb_cfg.show_behind    = FALSE;
     tb_cfg.transparency   = 0;
     tb_cfg.window_theme   = TB_WINTHEME_OFF;
     tb_cfg.classic_start  = TRUE;
@@ -3397,6 +3705,7 @@ void tb_settings_load(void)
     read_bool( key, L"ShowClock",         &tb_cfg.show_clock );
     read_bool( key, L"ShowDate",          &tb_cfg.show_date );
     read_bool( key, L"ShowDesktopButton", &tb_cfg.show_desktop_btn );
+    read_bool( key, L"ShowActionCenter",  &tb_cfg.show_notif_btn );
     read_bool( key, L"ShowTray",          &tb_cfg.show_tray );
     read_int( key, L"Separator",          &tb_cfg.separator, 0, 3 );
 
@@ -3406,6 +3715,7 @@ void tb_settings_load(void)
     read_int( key, L"Transparency",       &tb_cfg.transparency, 0, 90 );
     read_bool( key, L"Glass",             &tb_cfg.glass );
     read_int( key, L"GlassBlur",          &tb_cfg.glass_blur, 1, 12 );
+    read_bool( key, L"ShowBehind",        &tb_cfg.show_behind );
     read_color( key, L"Accent",           &tb_cfg.accent );
     read_int( key, L"IndicatorMode",      &tb_cfg.indicator_mode, 0, 2 );
     read_color( key, L"IndicatorColor",   &tb_cfg.indicator_color );
@@ -3575,6 +3885,7 @@ void tb_settings_save(void)
     write_dword( key, L"ShowClock",          tb_cfg.show_clock );
     write_dword( key, L"ShowDate",           tb_cfg.show_date );
     write_dword( key, L"ShowDesktopButton",  tb_cfg.show_desktop_btn );
+    write_dword( key, L"ShowActionCenter",   tb_cfg.show_notif_btn );
     write_dword( key, L"ShowTray",           tb_cfg.show_tray );
     write_dword( key, L"Separator",          tb_cfg.separator );
 
@@ -3584,6 +3895,7 @@ void tb_settings_save(void)
     write_dword( key, L"Transparency",       tb_cfg.transparency );
     write_dword( key, L"Glass",              tb_cfg.glass );
     write_dword( key, L"GlassBlur",          tb_cfg.glass_blur );
+    write_dword( key, L"ShowBehind",         tb_cfg.show_behind );
     write_dword( key, L"Accent",             tb_cfg.accent );
     write_dword( key, L"IndicatorMode",      tb_cfg.indicator_mode );
     write_dword( key, L"IndicatorColor",     tb_cfg.indicator_color );
@@ -3719,6 +4031,423 @@ void tb_settings_reset(void)
     tb_pins_save();
     tb_tiles_save();
     tb_links_save();
+}
+
+/* ------------------------------------------------------------------ */
+/* backup / restore of all settings in one .eb file                     */
+/* ------------------------------------------------------------------ */
+/*
+ * File layout (little endian): DWORD magic "EKB1", DWORD version, then records until EB_END:
+ *   EB_KEY   wstr key                                       (key below HKEY_CURRENT_USER)
+ *   EB_VALUE wstr key, wstr name, DWORD type, DWORD size, bytes
+ *   EB_FILE  wstr path, DWORD size, bytes                   (picture / icon / desktop shortcut)
+ * wstr = DWORD length in characters + UTF-16 characters (no terminator).
+ * Saved: everything under Software\Wine\Explorer (taskbar, Start panel, tiles, pins, links, desktop icon
+ * positions and pictures, custom icons, file manager), the wallpaper and colour settings of Control Panel,
+ * the shortcuts on the desktop and every picture / icon file those settings point to.
+ */
+
+#define EB_MAGIC   0x31424b45
+#define EB_MAXFILE (32u * 1024 * 1024)
+
+enum { EB_END, EB_VALUE, EB_KEY, EB_FILE };
+
+static const WCHAR *const eb_roots[] =
+{
+    L"Software\\Wine\\Explorer",
+    L"Control Panel\\Desktop",
+    L"Control Panel\\Colors",
+};
+
+struct eb_out
+{
+    HANDLE h;
+    BOOL   ok;
+    WCHAR **files;
+    int    nfiles, cap;
+};
+
+static void eb_write( struct eb_out *o, const void *p, DWORD n )
+{
+    DWORD w;
+
+    if (!o->ok || !n) return;
+    if (!WriteFile( o->h, p, n, &w, NULL ) || w != n) o->ok = FALSE;
+}
+
+static void eb_w32( struct eb_out *o, DWORD v ) { eb_write( o, &v, sizeof(v) ); }
+
+static void eb_wstr( struct eb_out *o, const WCHAR *s )
+{
+    DWORD n = lstrlenW( s );
+
+    eb_w32( o, n );
+    eb_write( o, s, n * sizeof(WCHAR) );
+}
+
+static BOOL eb_is_picture( const WCHAR *path )
+{
+    static const WCHAR *const ext[] = { L".png", L".jpg", L".jpeg", L".bmp", L".gif", L".ico", L".dib" };
+    const WCHAR *dot = wcsrchr( path, '.' );
+    int i;
+
+    if (!dot) return FALSE;
+    for (i = 0; i < (int)ARRAY_SIZE(ext); i++) if (!lstrcmpiW( dot, ext[i] )) return TRUE;
+    return FALSE;
+}
+
+static BOOL eb_is_abs_path( const WCHAR *p )
+{
+    return p[0] && p[1] == ':' && (p[2] == '\\' || p[2] == '/') && !wcsstr( p, L".." );
+}
+
+/* a registry string that names an existing picture (or ends with "|<picture>") is saved with the backup */
+static void eb_note_file( struct eb_out *o, const WCHAR *value )
+{
+    const WCHAR *p = wcsrchr( value, '|' );
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    int i;
+
+    p = p ? p + 1 : value;
+    if (!eb_is_abs_path( p ) || !eb_is_picture( p )) return;
+    if (!GetFileAttributesExW( p, GetFileExInfoStandard, &fad ) || (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return;
+    if (fad.nFileSizeHigh || fad.nFileSizeLow > EB_MAXFILE) return;
+    for (i = 0; i < o->nfiles; i++) if (!lstrcmpiW( o->files[i], p )) return;
+    if (o->nfiles == o->cap)
+    {
+        int cap = o->cap ? o->cap * 2 : 32;
+        WCHAR **tmp = realloc( o->files, cap * sizeof(*tmp) );
+        if (!tmp) return;
+        o->files = tmp;
+        o->cap = cap;
+    }
+    if ((o->files[o->nfiles] = wcsdup( p ))) o->nfiles++;
+}
+
+static void eb_export_key( struct eb_out *o, const WCHAR *path, int depth )
+{
+    HKEY key;
+    DWORD i, nsub, maxsub, nval, maxname, maxdata;
+    WCHAR *name, *sub;
+    BYTE *data;
+
+    if (depth > 12 || RegOpenKeyExW( HKEY_CURRENT_USER, path, 0, KEY_READ, &key )) return;
+    eb_w32( o, EB_KEY );
+    eb_wstr( o, path );
+    if (RegQueryInfoKeyW( key, NULL, NULL, NULL, &nsub, &maxsub, NULL, &nval, &maxname, &maxdata, NULL, NULL ))
+    {
+        RegCloseKey( key );
+        return;
+    }
+    name = malloc( (maxname + 1) * sizeof(WCHAR) );
+    data = malloc( maxdata + 2 * sizeof(WCHAR) );
+    for (i = 0; name && data && i < nval; i++)
+    {
+        DWORD nl = maxname + 1, dl = maxdata, type;
+
+        if (RegEnumValueW( key, i, name, &nl, NULL, &type, data, &dl )) continue;
+        if (!lstrcmpiW( name, L"Booting" )) continue;            /* crash-guard flag: never restored */
+        eb_w32( o, EB_VALUE );
+        eb_wstr( o, path );
+        eb_wstr( o, name );
+        eb_w32( o, type );
+        eb_w32( o, dl );
+        eb_write( o, data, dl );
+        if (type == REG_SZ || type == REG_EXPAND_SZ)
+        {
+            memset( data + dl, 0, 2 * sizeof(WCHAR) );
+            eb_note_file( o, (const WCHAR *)data );
+        }
+    }
+    free( name );
+    free( data );
+
+    sub = malloc( (maxsub + 1) * sizeof(WCHAR) );
+    for (i = 0; sub && i < nsub; i++)
+    {
+        DWORD l = maxsub + 1;
+        WCHAR *child;
+
+        if (RegEnumKeyExW( key, i, sub, &l, NULL, NULL, NULL, NULL )) continue;
+        if (!(child = malloc( (lstrlenW( path ) + l + 2) * sizeof(WCHAR) ))) continue;
+        wsprintfW( child, L"%s\\%s", path, sub );
+        eb_export_key( o, child, depth + 1 );
+        free( child );
+    }
+    free( sub );
+    RegCloseKey( key );
+}
+
+static void eb_write_file( struct eb_out *o, const WCHAR *stored_name, const WCHAR *real_path )
+{
+    HANDLE f = CreateFileW( real_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
+    DWORD size, got = 0;
+    BYTE *buf;
+
+    if (f == INVALID_HANDLE_VALUE) return;
+    size = GetFileSize( f, NULL );
+    if (size == INVALID_FILE_SIZE || size > EB_MAXFILE || !(buf = malloc( size ? size : 1 ))) { CloseHandle( f ); return; }
+    if (size && (!ReadFile( f, buf, size, &got, NULL ) || got != size)) { free( buf ); CloseHandle( f ); return; }
+    CloseHandle( f );
+    eb_w32( o, EB_FILE );
+    eb_wstr( o, stored_name );
+    eb_w32( o, size );
+    eb_write( o, buf, size );
+    free( buf );
+}
+
+static BOOL eb_backup( const WCHAR *file )
+{
+    struct eb_out o;
+    int i;
+
+    memset( &o, 0, sizeof(o) );
+    o.h = CreateFileW( file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
+    if (o.h == INVALID_HANDLE_VALUE) return FALSE;
+    o.ok = TRUE;
+
+    tb_settings_save();                                   /* make sure the registry holds the current state */
+    tb_pins_save();
+    tb_tiles_save();
+    tb_links_save();
+
+    eb_w32( &o, EB_MAGIC );
+    eb_w32( &o, 1 );
+    for (i = 0; i < (int)ARRAY_SIZE(eb_roots); i++) eb_export_key( &o, eb_roots[i], 0 );
+
+    if (desktop_folder)                                   /* the shortcuts on the desktop */
+    {
+        WIN32_FIND_DATAW fd;
+        WCHAR pattern[MAX_PATH], real[MAX_PATH], stored[MAX_PATH];
+        HANDLE h;
+
+        wsprintfW( pattern, L"%s\\*", desktop_folder );
+        if ((h = FindFirstFileW( pattern, &fd )) != INVALID_HANDLE_VALUE)
+        {
+            do
+            {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                if (lstrlenW( desktop_folder ) + lstrlenW( fd.cFileName ) + 2 >= MAX_PATH) continue;
+                wsprintfW( real, L"%s\\%s", desktop_folder, fd.cFileName );
+                wsprintfW( stored, L"%%DESKTOP%%\\%s", fd.cFileName );
+                eb_write_file( &o, stored, real );
+            } while (FindNextFileW( h, &fd ));
+            FindClose( h );
+        }
+    }
+    for (i = 0; i < o.nfiles; i++)                        /* pictures and icons the settings use */
+    {
+        eb_write_file( &o, o.files[i], o.files[i] );
+        free( o.files[i] );
+    }
+    free( o.files );
+    eb_w32( &o, EB_END );
+    CloseHandle( o.h );
+    if (!o.ok) DeleteFileW( file );
+    return o.ok;
+}
+
+struct eb_in { const BYTE *p; size_t n, pos; BOOL bad; };
+
+static DWORD eb_r32( struct eb_in *r )
+{
+    DWORD v = 0;
+
+    if (r->bad || r->n - r->pos < 4) { r->bad = TRUE; return 0; }
+    memcpy( &v, r->p + r->pos, 4 );
+    r->pos += 4;
+    return v;
+}
+
+static const BYTE *eb_rbytes( struct eb_in *r, DWORD n )
+{
+    const BYTE *p;
+
+    if (r->bad || r->n - r->pos < n) { r->bad = TRUE; return NULL; }
+    p = r->p + r->pos;
+    r->pos += n;
+    return p;
+}
+
+static WCHAR *eb_rstr( struct eb_in *r )
+{
+    DWORD n = eb_r32( r );
+    const BYTE *b;
+    WCHAR *s;
+
+    if (n > 32768 || !(b = eb_rbytes( r, n * sizeof(WCHAR) )) || !(s = malloc( (n + 1) * sizeof(WCHAR) ))) { r->bad = TRUE; return NULL; }
+    memcpy( s, b, n * sizeof(WCHAR) );
+    s[n] = 0;
+    return s;
+}
+
+static BOOL eb_key_allowed( const WCHAR *key )
+{
+    int i, len;
+
+    if (wcsstr( key, L".." )) return FALSE;
+    for (i = 0; i < (int)ARRAY_SIZE(eb_roots); i++)
+    {
+        len = lstrlenW( eb_roots[i] );
+        if (!_wcsnicmp( key, eb_roots[i], len ) && (!key[len] || key[len] == '\\')) return TRUE;
+    }
+    return FALSE;
+}
+
+static void eb_make_dirs( WCHAR *path )
+{
+    WCHAR *p;
+
+    for (p = path + 3; *p; p++)
+        if (*p == '\\' || *p == '/')
+        {
+            WCHAR c = *p;
+            *p = 0;
+            CreateDirectoryW( path, NULL );
+            *p = c;
+        }
+}
+
+static BOOL eb_store_file( const WCHAR *stored, const BYTE *data, DWORD size )
+{
+    WCHAR real[MAX_PATH];
+    HANDLE f;
+    DWORD w;
+    BOOL ok;
+
+    if (!wcsncmp( stored, L"%DESKTOP%\\", 10 ))
+    {
+        if (!desktop_folder || wcspbrk( stored + 10, L"\\/:" ) || !stored[10]) return FALSE;
+        if (lstrlenW( desktop_folder ) + lstrlenW( stored + 10 ) + 2 >= MAX_PATH) return FALSE;
+        wsprintfW( real, L"%s\\%s", desktop_folder, stored + 10 );
+    }
+    else
+    {
+        if (!eb_is_abs_path( stored ) || !eb_is_picture( stored ) || lstrlenW( stored ) >= MAX_PATH) return FALSE;
+        lstrcpyW( real, stored );
+    }
+    eb_make_dirs( real );
+    f = CreateFileW( real, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
+    if (f == INVALID_HANDLE_VALUE) return FALSE;
+    ok = !size || (WriteFile( f, data, size, &w, NULL ) && w == size);
+    CloseHandle( f );
+    return ok;
+}
+
+/* walks the file; with apply == FALSE it only checks that it is well formed and counts the records */
+static BOOL eb_walk( const BYTE *buf, size_t len, BOOL apply, int *n_values, int *n_files )
+{
+    struct eb_in r = { buf, len, 0, FALSE };
+
+    *n_values = *n_files = 0;
+    if (eb_r32( &r ) != EB_MAGIC || eb_r32( &r ) != 1) return FALSE;
+    for (;;)
+    {
+        DWORD kind = eb_r32( &r );
+
+        if (r.bad) return FALSE;
+        if (kind == EB_END) return TRUE;
+        if (kind == EB_KEY)
+        {
+            WCHAR *key = eb_rstr( &r );
+            HKEY hk;
+
+            if (!key) return FALSE;
+            if (!eb_key_allowed( key )) { free( key ); return FALSE; }
+            if (apply && !RegCreateKeyExW( HKEY_CURRENT_USER, key, 0, NULL, 0, KEY_SET_VALUE, NULL, &hk, NULL )) RegCloseKey( hk );
+            free( key );
+        }
+        else if (kind == EB_VALUE)
+        {
+            WCHAR *key = eb_rstr( &r ), *name = eb_rstr( &r );
+            DWORD type = eb_r32( &r ), size = eb_r32( &r );
+            const BYTE *data = eb_rbytes( &r, size );
+            HKEY hk;
+
+            if (!key || !name || !data && size || !eb_key_allowed( key )) { free( key ); free( name ); return FALSE; }
+            if (apply && !RegCreateKeyExW( HKEY_CURRENT_USER, key, 0, NULL, 0, KEY_SET_VALUE, NULL, &hk, NULL ))
+            {
+                RegSetValueExW( hk, name, 0, type, data, size );
+                RegCloseKey( hk );
+            }
+            (*n_values)++;
+            free( key );
+            free( name );
+        }
+        else if (kind == EB_FILE)
+        {
+            WCHAR *path = eb_rstr( &r );
+            DWORD size = eb_r32( &r );
+            const BYTE *data = eb_rbytes( &r, size );
+
+            if (!path || (!data && size)) { free( path ); return FALSE; }
+            if (apply) eb_store_file( path, data, size );
+            (*n_files)++;
+            free( path );
+        }
+        else return FALSE;
+    }
+}
+
+/* returns 0 = failed to read, -1 = not a valid backup, 1 = restored */
+static int eb_restore( const WCHAR *file, int *n_values, int *n_files )
+{
+    HANDLE f = CreateFileW( file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    DWORD size, got;
+    BYTE *buf;
+    int i, ret = 1;
+
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    size = GetFileSize( f, NULL );
+    if (size == INVALID_FILE_SIZE || size < 8 || size > 256u * 1024 * 1024 || !(buf = malloc( size ))) { CloseHandle( f ); return 0; }
+    if (!ReadFile( f, buf, size, &got, NULL ) || got != size) { free( buf ); CloseHandle( f ); return 0; }
+    CloseHandle( f );
+
+    if (!eb_walk( buf, size, FALSE, n_values, n_files )) { free( buf ); return -1; }   /* check first, change nothing if bad */
+
+    RegDeleteTreeW( HKEY_CURRENT_USER, eb_roots[0] );     /* exact copy: settings that were not in the backup disappear */
+    if (!eb_walk( buf, size, TRUE, n_values, n_files )) ret = -1;
+    free( buf );
+
+    tb_settings_load();                                   /* take the restored values into the running explorer */
+    tb_settings_apply();
+    SystemParametersInfoW( SPI_SETDESKWALLPAPER, 0, NULL, SPIF_SENDCHANGE );
+    for (i = 0; i < (int)nb_launchers; i++) load_launcher_prefs( launchers[i] );
+    if (desktop_hwnd) { relayout_launchers(); forget_pictures(); InvalidateRect( desktop_hwnd, NULL, TRUE ); }
+    return ret;
+}
+
+static void eb_ui_backup( HWND owner )
+{
+    static const WCHAR filter[] = L"Explorer backup (*.eb)\0*.eb\0All files (*.*)\0*.*\0\0";
+    WCHAR path[MAX_PATH] = L"ExplorerBackup.eb";
+
+    if (!ui_save_file( owner, path, ARRAY_SIZE(path), filter, L"eb" )) return;
+    if (eb_backup( path ))
+        MessageBoxW( owner, L"Everything was saved: taskbar, Start panel, desktop, shortcuts, icons and wallpaper.", L"Backup", MB_OK | MB_ICONINFORMATION );
+    else
+        MessageBoxW( owner, L"The backup could not be written. Check the folder and the free space.", L"Backup", MB_OK | MB_ICONERROR );
+}
+
+static void eb_ui_restore( HWND owner )
+{
+    static const WCHAR filter[] = L"Explorer backup (*.eb)\0*.eb\0All files (*.*)\0*.*\0\0";
+    WCHAR path[MAX_PATH], msg[256];
+    int nv, nf, r;
+
+    if (!ui_browse_file( owner, path, ARRAY_SIZE(path), filter )) return;
+    if (MessageBoxW( owner, L"Restore this backup? Your current taskbar, Start panel, desktop and appearance settings will be replaced.",
+                     L"Restore", MB_YESNO | MB_ICONQUESTION ) != IDYES) return;
+    r = eb_restore( path, &nv, &nf );
+    if (r == 1)
+    {
+        wsprintfW( msg, L"Restored %d settings and %d files. If anything still looks old, restart the container.", nv, nf );
+        MessageBoxW( owner, msg, L"Restore", MB_OK | MB_ICONINFORMATION );
+    }
+    else if (r == -1)
+        MessageBoxW( owner, L"This is not a valid backup file (or it is damaged). Nothing was changed.", L"Restore", MB_OK | MB_ICONERROR );
+    else
+        MessageBoxW( owner, L"The file could not be read.", L"Restore", MB_OK | MB_ICONERROR );
 }
 
 /* ------------------------------------------------------------------ */
@@ -4009,7 +4738,7 @@ enum
     ACT_SHUFFLE, ACT_PIN_ADD, ACT_PIN_REMOVE, ACT_TILE_ADD, ACT_TILE_REMOVE, ACT_LINK_ADD_BUILTIN,
     ACT_LINK_ADD_FILE, ACT_LINK_REMOVE, ACT_RESET, ACT_DESK_SIZE, ACT_DESK_RESETPOS,
     ACT_APP_LIST, ACT_APP_TILE, ACT_APP_PIN, ACT_APP_DESK, ACT_ICON_POWER, ACT_ICON_DOCS, ACT_ICON_PICS,
-    ACT_ICON_SETTINGS, ACT_ICON_USER, ACT_ICON_MENU, ACT_ICON_RESET_ALL
+    ACT_ICON_SETTINGS, ACT_ICON_USER, ACT_ICON_MENU, ACT_ICON_RESET_ALL, ACT_BACKUP, ACT_RESTORE
 };
 
 struct widget
@@ -4209,6 +4938,7 @@ static void build_taskbar(void)
     toggle( L"Show window titles next to the icons", &tb_cfg.show_titles );
     toggle( L"Show the clock", &tb_cfg.show_clock );
     w = toggle( L"Show the date under the time", &tb_cfg.show_date );                       depends( w, &tb_cfg.show_clock, TRUE );
+    toggle( L"Show the notifications and quick actions button", &tb_cfg.show_notif_btn );
     toggle( L"Show the 'show desktop' button", &tb_cfg.show_desktop_btn );
     toggle( L"Show system tray icons", &tb_cfg.show_tray );
     combo( L"Line between pinned shortcuts and running apps", &tb_cfg.separator, sep_names, 4 );
@@ -4236,6 +4966,8 @@ static void build_personal(void)
     slider( L"Transparency", &tb_cfg.transparency, 0, 90, L" %" );
     toggle( L"Liquid glass effect (blurred, glossy)", &tb_cfg.glass );
     w = slider( L"Glass blur", &tb_cfg.glass_blur, 1, 12, L" px" );                         depends( w, &tb_cfg.glass, TRUE );
+    toggle( L"Show open windows through the transparent taskbar / Start panel (not only the wallpaper)", &tb_cfg.show_behind );
+    note( L"Experimental: the picture behind the bar is refreshed when windows move or open under it (the bar flickers for a moment). Off = wallpaper only." );
     colorw( L"Accent colour", &tb_cfg.accent );
 
     heading( L"Window title bars" );
@@ -4360,6 +5092,10 @@ static void build_about(void)
     note( L"Custom Wine explorer: Windows 10 style taskbar, Start panel, desktop and settings. the file manager is built in." );
     if (tb_safe_mode)
         note( L"The last start did not finish, so glass, transparency, window colours, the custom Start button and auto-hide were switched off. You can turn them back on in the other pages." );
+    heading( L"Backup and restore" );
+    note( L"One .eb file keeps the taskbar, Start panel, tiles, desktop shortcuts and icon positions, custom icons, wallpaper and colours." );
+    button( L"Back up all settings to a .eb file...", ACT_BACKUP, GLYPH_PICTURE );
+    button( L"Restore all settings from a .eb file...", ACT_RESTORE, GLYPH_REFRESH );
     heading( L"Reset" );
     button( L"Reset every setting to its default", ACT_RESET, GLYPH_REFRESH );
 }
@@ -5255,6 +5991,13 @@ static void do_action( const struct widget *w, int x, int y )
         break;
     case ACT_DESK_RESETPOS:
         desktop_reset_positions();
+        break;
+    case ACT_BACKUP:
+        eb_ui_backup( win );
+        break;
+    case ACT_RESTORE:
+        eb_ui_restore( win );
+        rebuild_current();
         break;
     }
 }

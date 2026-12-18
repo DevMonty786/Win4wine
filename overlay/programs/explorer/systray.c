@@ -113,6 +113,10 @@ static struct icon *balloon_icon;
 static HWND balloon_window;
 static POINT balloon_pos;
 
+/* Action Center (defined in the taskbar part of this file) */
+static void ac_record( const WCHAR *title, const WCHAR *text );
+static BOOL ac_dnd(void);
+
 #define MIN_DISPLAYED 8
 #define ICON_BORDER  2
 
@@ -266,6 +270,12 @@ static BOOL show_balloon( struct icon *icon )
     if (!show_systray) return FALSE;  /* systray has been hidden */
     if (icon->display == ICON_DISPLAY_HIDDEN) return FALSE;  /* not displayed */
     if (!icon->info_text[0]) return FALSE;  /* no balloon */
+    ac_record( icon->info_title, icon->info_text );   /* keep it in the notification history */
+    if (ac_dnd())                                      /* "Do not disturb": no pop-up */
+    {
+        icon->info_text[0] = 0;
+        return FALSE;
+    }
     balloon_icon = icon;
     SetTimer( icon->window, BALLOON_CREATE_TIMER, BALLOON_CREATE_TIMEOUT, NULL );
     return TRUE;
@@ -1179,7 +1189,7 @@ struct pin_state
     RECT     rc;
 };
 
-enum { HIT_NONE, HIT_START, HIT_PIN, HIT_APP, HIT_CLOCK, HIT_DESK, HIT_EDGE };
+enum { HIT_NONE, HIT_START, HIT_PIN, HIT_APP, HIT_CLOCK, HIT_NOTIF, HIT_DESK, HIT_EDGE };
 
 struct hit
 {
@@ -1203,6 +1213,21 @@ static RECT bar_rect;            /* screen coordinates of the visible bar */
 static int  cw, ch;              /* client size */
 static RECT start_rc, sep_rc, tray_rc, clock_rc, desk_rc;
 static BOOL sep_shown, clock_shown, desk_shown;
+
+/* notifications / messages button and its flyout */
+enum { AC_WIFI, AC_BT, AC_FLIGHT, AC_DND, AC_NIGHT, AC_VPN };
+enum { ICO_WIFI, ICO_BT, ICO_FLIGHT, ICO_MOON, ICO_SUN, ICO_SHIELD, ICO_BUBBLE, ICO_SPEAKER, ICO_GEAR, ICO_PENCIL, ICO_BATTERY };
+static RECT notif_rc;
+static BOOL notif_shown;
+static struct ui_canvas behind_cv;       /* what lies under the bar (windows + wallpaper) */
+static BOOL behind_valid, behind_in_capture, behind_dirty;
+static RECT behind_rc;
+static DWORD behind_sig, behind_tick, behind_next_try;
+static int  ac_count, ac_unread;
+static HWND ac_wnd;
+static void ac_draw_icon( HDC dc, int kind, int cx, int cy, COLORREF color, COLORREF behind, int percent );
+static void toggle_action_center(void);
+static LRESULT CALLBACK ac_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp );
 static int  icon_sz, btn_len, app_len;
 static BOOL titled;
 static int  tray_rows = 1, tray_cols = 1;
@@ -1634,7 +1659,7 @@ static void layout_taskbar(void)
     int total = horiz ? cw : ch;
     int cross = horiz ? ch : cw;
     int icx = GetSystemMetrics( SM_CXSMICON ) + 4, icy = GetSystemMetrics( SM_CYSMICON ) + 4;
-    int n_tray, tray_len = 0, clock_len = 0, desk_len = 0, tail_start, sep_len;
+    int n_tray, tray_len = 0, clock_len = 0, desk_len = 0, notif_len = 0, tail_start, sep_len;
     int start_len, pins_len, avail, begin, pos, fit, count = 0, shown_count, i;
     struct app_item *app;
 
@@ -1692,11 +1717,15 @@ static void layout_taskbar(void)
         else clock_len = clock_two_lines() ? ui_scale( 46 ) : ui_scale( 28 );
     }
 
-    tail_start = total - desk_len - clock_len - tray_len;
+    notif_shown = tb_cfg.show_notif_btn;
+    if (notif_shown) notif_len = horiz ? ui_scale( 38 ) : ui_scale( 30 );
+
+    tail_start = total - desk_len - notif_len - clock_len - tray_len;
     if (tail_start < 0) tail_start = 0;
 
     make_rect( &desk_rc, total - desk_len, desk_len );
-    make_rect( &clock_rc, total - desk_len - clock_len, clock_len );
+    make_rect( &notif_rc, total - desk_len - notif_len, notif_len );
+    make_rect( &clock_rc, total - desk_len - notif_len - clock_len, clock_len );
     make_rect( &tray_rc, tail_start, tray_len );
 
     /* ---- front group: start, pins, separator, running apps ---- */
@@ -1831,11 +1860,19 @@ static void rebuild_bg(void)
 
     if (see_through)
     {
-        /* snapshot of the wallpaper area that lies under the bar */
-        FillRect( bg.dc, &all, GetSysColorBrush( COLOR_DESKTOP ) );
-        SetViewportOrgEx( bg.dc, -bar_rect.left, -bar_rect.top, NULL );
-        PaintDesktop( bg.dc );
-        SetViewportOrgEx( bg.dc, 0, 0, NULL );
+        if (tb_cfg.show_behind && behind_valid && behind_cv.w == cw && behind_cv.h == ch &&
+            EqualRect( &behind_rc, &bar_rect ))
+        {
+            BitBlt( bg.dc, 0, 0, cw, ch, behind_cv.dc, 0, 0, SRCCOPY );    /* windows + wallpaper under the bar */
+        }
+        else
+        {
+            /* snapshot of the wallpaper area that lies under the bar */
+            FillRect( bg.dc, &all, GetSysColorBrush( COLOR_DESKTOP ) );
+            SetViewportOrgEx( bg.dc, -bar_rect.left, -bar_rect.top, NULL );
+            PaintDesktop( bg.dc );
+            SetViewportOrgEx( bg.dc, 0, 0, NULL );
+        }
         GdiFlush();
 
         if (tb_cfg.glass) ui_box_blur( &bg, tb_cfg.glass_blur );
@@ -2067,6 +2104,11 @@ static void paint_bar( HDC hdc, const RECT *clip )
         a = state_alpha( HIT_CLOCK, 0, NULL, cal_wnd && IsWindowVisible( cal_wnd ));
         if (a) ui_fill( &bb, &clock_rc, fg, a );
     }
+    if (notif_shown)
+    {
+        a = state_alpha( HIT_NOTIF, 0, NULL, ac_wnd && IsWindowVisible( ac_wnd ));
+        if (a) ui_fill( &bb, &notif_rc, fg, a );
+    }
     if (desk_shown)
     {
         a = state_alpha( HIT_DESK, 0, NULL, FALSE );
@@ -2117,6 +2159,31 @@ static void paint_bar( HDC hdc, const RECT *clip )
             DrawTextW( bb.dc, d, -1, &r2, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX );
         }
         else DrawTextW( bb.dc, t, -1, &clock_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX );
+    }
+    if (notif_shown)
+    {
+        int ncx = (notif_rc.left + notif_rc.right) / 2, ncy = (notif_rc.top + notif_rc.bottom) / 2;
+
+        ac_draw_icon( bb.dc, ICO_BUBBLE, ncx, ncy, fg, fg, 0 );
+        if (ac_unread)
+        {
+            WCHAR num[8];
+            RECT br;
+            HBRUSH nb = CreateSolidBrush( tb_cfg.accent ), onb = SelectObject( bb.dc, nb );
+            HPEN np = SelectObject( bb.dc, GetStockObject( NULL_PEN ) );
+
+            SetRect( &br, ncx + ui_scale( 2 ), ncy - ui_scale( 15 ), ncx + ui_scale( 16 ), ncy - ui_scale( 1 ) );
+            Ellipse( bb.dc, br.left, br.top, br.right + 1, br.bottom + 1 );
+            SelectObject( bb.dc, np );
+            SelectObject( bb.dc, onb );
+            DeleteObject( nb );
+            if (ac_unread > 9) lstrcpyW( num, L"9+" ); else wsprintfW( num, L"%d", ac_unread );
+            SelectObject( bb.dc, font_small );
+            SetTextColor( bb.dc, RGB(255,255,255) );
+            DrawTextW( bb.dc, num, -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX );
+            SetTextColor( bb.dc, fg );
+            SelectObject( bb.dc, font_ui );
+        }
     }
     SelectObject( bb.dc, old_font );
 
@@ -2349,6 +2416,7 @@ static void hit_test( int x, int y, struct hit *h )
     LIST_FOR_EACH_ENTRY( app, &apps, struct app_item, entry )
         if (app->shown && PtInRect( &app->rc, pt )) { h->kind = HIT_APP; h->app = app; return; }
     if (clock_shown && PtInRect( &clock_rc, pt )) { h->kind = HIT_CLOCK; return; }
+    if (notif_shown && PtInRect( &notif_rc, pt )) { h->kind = HIT_NOTIF; return; }
     if (desk_shown && PtInRect( &desk_rc, pt )) { h->kind = HIT_DESK; return; }
 }
 
@@ -2441,7 +2509,7 @@ static void toggle_show_desktop(void)
 
 static HWND cal_monthcal;
 
-static void position_flyout( HWND flyout )
+static void position_flyout( HWND flyout, const RECT *anchor )
 {
     RECT fr, work;
     int w, h, x, y, sw, sh;
@@ -2453,10 +2521,10 @@ static void position_flyout( HWND flyout )
 
     switch (tb_cfg.edge)
     {
-    case TB_EDGE_TOP:   y = bar_rect.bottom + 4; x = clock_rc.right + bar_rect.left - w; break;
-    case TB_EDGE_LEFT:  x = bar_rect.right + 4;  y = clock_rc.bottom + bar_rect.top - h; break;
-    case TB_EDGE_RIGHT: x = bar_rect.left - w - 4; y = clock_rc.bottom + bar_rect.top - h; break;
-    default:            y = bar_rect.top - h - 4; x = clock_rc.right + bar_rect.left - w; break;
+    case TB_EDGE_TOP:   y = bar_rect.bottom + 4; x = anchor->right + bar_rect.left - w; break;
+    case TB_EDGE_LEFT:  x = bar_rect.right + 4;  y = anchor->bottom + bar_rect.top - h; break;
+    case TB_EDGE_RIGHT: x = bar_rect.left - w - 4; y = anchor->bottom + bar_rect.top - h; break;
+    default:            y = bar_rect.top - h - 4; x = anchor->right + bar_rect.left - w; break;
     }
     SetRect( &work, 0, 0, sw, sh );
     x = max( 0, min( x, work.right - w ));
@@ -2587,10 +2655,536 @@ static void toggle_calendar(void)
                                WS_POPUP | WS_BORDER | WS_CLIPCHILDREN, 0, 0, 300, 400, NULL, NULL,
                                GetModuleHandleW( NULL ), NULL );
     if (!cal_wnd) return;
-    position_flyout( cal_wnd );
+    position_flyout( cal_wnd, &clock_rc );
     ShowWindow( cal_wnd, SW_SHOW );
     SetForegroundWindow( cal_wnd );
     invalidate_rect( &clock_rc );
+}
+
+/* ------------------------------------------------------------------ */
+/* Action Center: notification history + quick actions flyout           */
+/* ------------------------------------------------------------------ */
+
+#define AC_MAX        30
+#define AC_TILES      6
+#define AC_REG_KEY    L"Software\\Wine\\Explorer\\Taskbar"
+
+
+struct ac_notif { WCHAR title[64]; WCHAR text[256]; SYSTEMTIME time; };
+
+static struct ac_notif ac_list[AC_MAX];
+static BOOL ac_state[AC_TILES] = { TRUE, TRUE, FALSE, FALSE, FALSE, FALSE };
+static int  ac_slider[2] = { 70, 50 };           /* brightness, volume */
+static BOOL ac_loaded;
+static int  ac_drag = -1, ac_hot = -1;
+
+static const WCHAR *const ac_tile_names[AC_TILES] =
+    { L"Wi-Fi", L"Bluetooth", L"Flight mode", L"Do not disturb", L"Night light", L"VPN" };
+
+struct ac_layout
+{
+    RECT clear, empty, card[3], tile[AC_TILES], slider[2], footer, gear, pencil;
+    int  ncards, w, h;
+};
+
+static void ac_load(void)
+{
+    HKEY key;
+    DWORD v, size = sizeof(v), type;
+    int i;
+
+    if (ac_loaded) return;
+    ac_loaded = TRUE;
+    if (RegOpenKeyExW( HKEY_CURRENT_USER, AC_REG_KEY, 0, KEY_READ, &key )) return;
+    if (!RegQueryValueExW( key, L"AcStates", NULL, &type, (BYTE *)&v, &size ) && type == REG_DWORD)
+        for (i = 0; i < AC_TILES; i++) ac_state[i] = (v >> i) & 1;
+    size = sizeof(v);
+    if (!RegQueryValueExW( key, L"AcBrightness", NULL, &type, (BYTE *)&v, &size ) && type == REG_DWORD && v <= 100) ac_slider[0] = v;
+    size = sizeof(v);
+    if (!RegQueryValueExW( key, L"AcVolume", NULL, &type, (BYTE *)&v, &size ) && type == REG_DWORD && v <= 100) ac_slider[1] = v;
+    RegCloseKey( key );
+}
+
+static void ac_save(void)
+{
+    HKEY key;
+    DWORD v = 0;
+    int i;
+
+    for (i = 0; i < AC_TILES; i++) if (ac_state[i]) v |= 1u << i;
+    if (RegCreateKeyExW( HKEY_CURRENT_USER, AC_REG_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL )) return;
+    RegSetValueExW( key, L"AcStates", 0, REG_DWORD, (const BYTE *)&v, sizeof(v) );
+    v = ac_slider[0];
+    RegSetValueExW( key, L"AcBrightness", 0, REG_DWORD, (const BYTE *)&v, sizeof(v) );
+    v = ac_slider[1];
+    RegSetValueExW( key, L"AcVolume", 0, REG_DWORD, (const BYTE *)&v, sizeof(v) );
+    RegCloseKey( key );
+}
+
+/* best effort: sets the wave-out volume if winmm can do it in this Wine */
+static void ac_apply_volume(void)
+{
+    LRESULT (WINAPI *set_volume)( HANDLE, DWORD );
+    HMODULE mm = LoadLibraryW( L"winmm.dll" );
+    DWORD v = (DWORD)ac_slider[1] * 0xffff / 100;
+
+    if (!mm) return;
+    set_volume = (void *)GetProcAddress( mm, "waveOutSetVolume" );
+    if (set_volume) set_volume( NULL, v | (v << 16) );
+    FreeLibrary( mm );
+}
+
+static void ac_do_layout( struct ac_layout *L )
+{
+    int m = ui_scale( 12 ), g = ui_scale( 8 ), w = ui_scale( 364 ), y = m, i;
+    int tw = (w - 2 * m - 2 * g) / 3, th = ui_scale( 66 ), sh = ui_scale( 34 );
+
+    memset( L, 0, sizeof(*L) );
+    L->w = w;
+    SetRect( &L->clear, w - m - ui_scale( 84 ), y, w - m, y + ui_scale( 26 ) );
+    y += ui_scale( 32 );
+    L->ncards = min( ac_count, 3 );
+    if (!L->ncards)
+    {
+        SetRect( &L->empty, m, y, w - m, y + ui_scale( 36 ) );
+        y += ui_scale( 36 ) + g;
+    }
+    for (i = 0; i < L->ncards; i++)
+    {
+        SetRect( &L->card[i], m, y, w - m, y + ui_scale( 58 ) );
+        y += ui_scale( 58 ) + g;
+    }
+    y += g;
+    for (i = 0; i < AC_TILES; i++)
+        SetRect( &L->tile[i], m + (i % 3) * (tw + g), y + (i / 3) * (th + g),
+                 m + (i % 3) * (tw + g) + tw, y + (i / 3) * (th + g) + th );
+    y += 2 * th + g + ui_scale( 14 );
+    for (i = 0; i < 2; i++)
+    {
+        SetRect( &L->slider[i], m + ui_scale( 40 ), y, w - m - ui_scale( 10 ), y + sh );
+        y += sh + g;
+    }
+    y += g;
+    SetRect( &L->footer, 0, y, w, y + ui_scale( 50 ) );
+    SetRect( &L->gear, w - m - ui_scale( 36 ), y + ui_scale( 7 ), w - m, y + ui_scale( 43 ) );
+    SetRect( &L->pencil, w - m - ui_scale( 80 ), y + ui_scale( 7 ), w - m - ui_scale( 44 ), y + ui_scale( 43 ) );
+    L->h = y + ui_scale( 50 );
+}
+
+/* simple vector glyphs, centred on (cx, cy), roughly 20 px at 100 % scale */
+static void ac_draw_icon( HDC dc, int kind, int cx, int cy, COLORREF color, COLORREF behind, int percent )
+{
+    int k = ui_scale( 100 );
+    HPEN pen = CreatePen( PS_SOLID, max( 1, ui_scale( 2 ) ), color ), old_pen = SelectObject( dc, pen );
+    HBRUSH fill = CreateSolidBrush( color ), old_brush = SelectObject( dc, GetStockObject( NULL_BRUSH ) );
+    POINT pt[8];
+    int i, r;
+
+#define P(v) ((v) * k / 100)
+    switch (kind)
+    {
+    case ICO_WIFI:
+        for (r = 5; r <= 13; r += 4)
+        {
+            int c = cy + P(6), d = P(r) * 7 / 10;
+            Arc( dc, cx - P(r) * 11 / 10, c - P(r) * 11 / 10, cx + P(r) * 11 / 10, c + P(r) * 11 / 10,
+                 cx + d, c - d, cx - d, c - d );
+        }
+        SelectObject( dc, fill );
+        Ellipse( dc, cx - P(2), cy + P(4), cx + P(2) + 1, cy + P(8) + 1 );
+        break;
+    case ICO_BT:
+    {
+        static const int bt[6][2] = { {-5,-4}, {5,4}, {0,8}, {0,-8}, {5,-4}, {-5,4} };
+        for (i = 0; i < 6; i++) { pt[i].x = cx + P(bt[i][0]); pt[i].y = cy + P(bt[i][1]); }
+        Polyline( dc, pt, 6 );
+        break;
+    }
+    case ICO_FLIGHT:
+        MoveToEx( dc, cx, cy - P(9), NULL ); LineTo( dc, cx, cy + P(9) );
+        MoveToEx( dc, cx - P(9), cy + P(3), NULL ); LineTo( dc, cx, cy - P(3) ); LineTo( dc, cx + P(9), cy + P(3) );
+        MoveToEx( dc, cx - P(4), cy + P(9), NULL ); LineTo( dc, cx, cy + P(6) ); LineTo( dc, cx + P(4), cy + P(9) );
+        break;
+    case ICO_MOON:
+    {
+        HBRUSH b2 = CreateSolidBrush( behind );
+        HPEN np = CreatePen( PS_NULL, 0, 0 );
+        SelectObject( dc, fill ); SelectObject( dc, np );
+        Ellipse( dc, cx - P(8), cy - P(8), cx + P(8), cy + P(8) );
+        SelectObject( dc, b2 );
+        Ellipse( dc, cx - P(2), cy - P(11), cx + P(14), cy + P(5) );
+        SelectObject( dc, pen );
+        DeleteObject( np ); DeleteObject( b2 );
+        break;
+    }
+    case ICO_SUN:
+        Ellipse( dc, cx - P(4), cy - P(4), cx + P(4) + 1, cy + P(4) + 1 );
+        for (i = 0; i < 8; i++)
+        {
+            static const int d[8][2] = { {1,0},{1,1},{0,1},{-1,1},{-1,0},{-1,-1},{0,-1},{1,-1} };
+            int dx = d[i][0], dy = d[i][1];
+            int a = P(7), b = P(10);
+            if (dx && dy) { a = P(5); b = P(7); }
+            MoveToEx( dc, cx + dx * a, cy + dy * a, NULL );
+            LineTo( dc, cx + dx * b, cy + dy * b );
+        }
+        break;
+    case ICO_SHIELD:
+    {
+        static const int sh[7][2] = { {0,-9}, {8,-5}, {8,2}, {0,9}, {-8,2}, {-8,-5}, {0,-9} };
+        for (i = 0; i < 7; i++) { pt[i].x = cx + P(sh[i][0]); pt[i].y = cy + P(sh[i][1]); }
+        Polyline( dc, pt, 7 );
+        MoveToEx( dc, cx - P(3), cy, NULL ); LineTo( dc, cx + P(3), cy );
+        break;
+    }
+    case ICO_BUBBLE:
+    {
+        POINT b[9] = { {-8,-7}, {8,-7}, {8,3}, {1,3}, {-3,8}, {-3,3}, {-8,3}, {-8,-7}, {-8,-7} };
+        for (i = 0; i < 8; i++) { b[i].x = cx + P(b[i].x); b[i].y = cy + P(b[i].y); }
+        Polyline( dc, b, 8 );
+        break;
+    }
+    case ICO_SPEAKER:
+    {
+        static const int sp[6][2] = { {-8,-3}, {-4,-3}, {1,-8}, {1,8}, {-4,3}, {-8,3} };
+        for (i = 0; i < 6; i++) { pt[i].x = cx + P(sp[i][0]); pt[i].y = cy + P(sp[i][1]); }
+        Polygon( dc, pt, 6 );
+        Arc( dc, cx - P(2), cy - P(6), cx + P(10), cy + P(6), cx + P(4), cy - P(5), cx + P(4), cy + P(5) );
+        break;
+    }
+    case ICO_GEAR:
+        Ellipse( dc, cx - P(5), cy - P(5), cx + P(5) + 1, cy + P(5) + 1 );
+        for (i = 0; i < 8; i++)
+        {
+            static const int d[8][2] = { {1,0},{1,1},{0,1},{-1,1},{-1,0},{-1,-1},{0,-1},{1,-1} };
+            int a = d[i][0] && d[i][1] ? 5 : 7, b = d[i][0] && d[i][1] ? 7 : 10;
+            MoveToEx( dc, cx + d[i][0] * P(a), cy + d[i][1] * P(a), NULL );
+            LineTo( dc, cx + d[i][0] * P(b), cy + d[i][1] * P(b) );
+        }
+        break;
+    case ICO_PENCIL:
+    {
+        static const int pc[6][2] = { {-7,7}, {-7,3}, {3,-7}, {7,-3}, {-3,7}, {-7,7} };
+        for (i = 0; i < 6; i++) { pt[i].x = cx + P(pc[i][0]); pt[i].y = cy + P(pc[i][1]); }
+        Polyline( dc, pt, 6 );
+        break;
+    }
+    case ICO_BATTERY:
+    {
+        RECT body = { cx - P(11), cy - P(6), cx + P(10), cy + P(6) }, in;
+        Rectangle( dc, body.left, body.top, body.right, body.bottom );
+        Rectangle( dc, body.right, cy - P(3), body.right + P(2), cy + P(3) );
+        in = body;
+        InflateRect( &in, -P(3), -P(3) );
+        in.right = in.left + (in.right - in.left) * max( 0, min( 100, percent ) ) / 100;
+        if (in.right > in.left) FillRect( dc, &in, fill );
+        break;
+    }
+    }
+#undef P
+    SelectObject( dc, old_brush );
+    SelectObject( dc, old_pen );
+    DeleteObject( pen );
+    DeleteObject( fill );
+}
+
+static void ac_round( HDC dc, const RECT *rc, COLORREF color, int radius )
+{
+    HBRUSH b = CreateSolidBrush( color ), ob = SelectObject( dc, b );
+    HPEN op = SelectObject( dc, GetStockObject( NULL_PEN ) );
+
+    RoundRect( dc, rc->left, rc->top, rc->right + 1, rc->bottom + 1, radius * 2, radius * 2 );
+    SelectObject( dc, op );
+    SelectObject( dc, ob );
+    DeleteObject( b );
+}
+
+static void ac_battery_text( WCHAR *out, int len, int *percent )
+{
+    SYSTEM_POWER_STATUS ps;
+
+    *percent = 100;
+    lstrcpynW( out, L"Plugged in", len );
+    if (!GetSystemPowerStatus( &ps ) || ps.BatteryLifePercent > 100) return;
+    *percent = ps.BatteryLifePercent;
+    wsprintfW( out, L"%d%%", ps.BatteryLifePercent );
+}
+
+static void ac_paint( HWND hwnd, HDC hdc )
+{
+    RECT rc, r;
+    struct ac_layout L;
+    HDC dc;
+    HBITMAP bmp, old_bmp;
+    HGDIOBJ old_font;
+    COLORREF base = tb_base_color(), fg = tb_text_color(), bgc = ui_blend( base, fg, 6 );
+    COLORREF off = ui_blend( bgc, fg, 9 ), on = tb_cfg.accent, sub = ui_blend( fg, bgc, 40 );
+    WCHAR t[300];
+    int i, pct, k;
+
+    GetClientRect( hwnd, &rc );
+    ac_do_layout( &L );
+    dc = CreateCompatibleDC( hdc );
+    bmp = CreateCompatibleBitmap( hdc, rc.right, rc.bottom );
+    old_bmp = SelectObject( dc, bmp );
+    {
+        HBRUSH b = CreateSolidBrush( bgc );
+        FillRect( dc, &rc, b );
+        DeleteObject( b );
+    }
+    SetBkMode( dc, TRANSPARENT );
+    old_font = SelectObject( dc, font_ui );
+
+    /* header */
+    SetTextColor( dc, fg );
+    SetRect( &r, ui_scale( 14 ), L.clear.top, L.clear.left, L.clear.bottom );
+    DrawTextW( dc, L"Notifications", -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX );
+    if (ac_count)
+    {
+        SetTextColor( dc, on );
+        DrawTextW( dc, L"Clear all", -1, &L.clear, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX );
+    }
+
+    if (!ac_count)
+    {
+        SetTextColor( dc, sub );
+        DrawTextW( dc, L"No new notifications", -1, &L.empty, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX );
+    }
+    for (i = 0; i < L.ncards; i++)
+    {
+        const struct ac_notif *n = &ac_list[i];
+        RECT tr;
+
+        ac_round( dc, &L.card[i], off, ui_scale( 6 ) );
+        ac_draw_icon( dc, ICO_BUBBLE, L.card[i].left + ui_scale( 22 ), (L.card[i].top + L.card[i].bottom) / 2, fg, off, 0 );
+        GetTimeFormatW( LOCALE_USER_DEFAULT, TIME_NOSECONDS, &n->time, NULL, t, ARRAY_SIZE(t) );
+        SetRect( &tr, L.card[i].left + ui_scale( 42 ), L.card[i].top + ui_scale( 6 ), L.card[i].right - ui_scale( 10 ), L.card[i].top + ui_scale( 26 ) );
+        SetTextColor( dc, sub );
+        SelectObject( dc, font_small );
+        DrawTextW( dc, t, -1, &tr, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX );
+        SelectObject( dc, font_ui );
+        SetTextColor( dc, fg );
+        tr.right -= ui_scale( 64 );
+        DrawTextW( dc, n->title[0] ? n->title : L"Notification", -1, &tr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX );
+        SetRect( &tr, L.card[i].left + ui_scale( 42 ), L.card[i].top + ui_scale( 26 ), L.card[i].right - ui_scale( 10 ), L.card[i].bottom - ui_scale( 4 ) );
+        SetTextColor( dc, sub );
+        SelectObject( dc, font_small );
+        DrawTextW( dc, n->text, -1, &tr, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX );
+        SelectObject( dc, font_ui );
+    }
+
+    /* quick action tiles */
+    for (i = 0; i < AC_TILES; i++)
+    {
+        static const int ico[AC_TILES] = { ICO_WIFI, ICO_BT, ICO_FLIGHT, ICO_MOON, ICO_SUN, ICO_SHIELD };
+        COLORREF tile = ac_state[i] ? on : (i == ac_hot ? ui_blend( off, fg, 8 ) : off);
+        COLORREF tc = ac_state[i] ? RGB(255,255,255) : fg;
+
+        ac_round( dc, &L.tile[i], tile, ui_scale( 8 ) );
+        ac_draw_icon( dc, ico[i], L.tile[i].left + ui_scale( 24 ), L.tile[i].top + ui_scale( 22 ), tc, tile, 0 );
+        SetTextColor( dc, tc );
+        SetRect( &r, L.tile[i].left + ui_scale( 12 ), L.tile[i].top + ui_scale( 38 ), L.tile[i].right - ui_scale( 6 ), L.tile[i].bottom - ui_scale( 4 ) );
+        DrawTextW( dc, ac_tile_names[i], -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX );
+    }
+
+    /* sliders */
+    for (i = 0; i < 2; i++)
+    {
+        int cy = (L.slider[i].top + L.slider[i].bottom) / 2, x;
+        RECT track = { L.slider[i].left, cy - ui_scale( 2 ), L.slider[i].right, cy + ui_scale( 2 ) + 1 }, done = track;
+
+        ac_draw_icon( dc, i ? ICO_SPEAKER : ICO_SUN, ui_scale( 26 ), cy, fg, bgc, 0 );
+        ac_round( dc, &track, ui_blend( bgc, fg, 18 ), ui_scale( 2 ) );
+        x = track.left + (track.right - track.left) * ac_slider[i] / 100;
+        done.right = x;
+        ac_round( dc, &done, on, ui_scale( 2 ) );
+        k = ui_scale( 8 );
+        {
+            HBRUSH b = CreateSolidBrush( RGB(255,255,255) ), ob = SelectObject( dc, b );
+            HPEN pn = CreatePen( PS_SOLID, 1, ui_blend( bgc, fg, 35 ) ), op = SelectObject( dc, pn );
+            Ellipse( dc, x - k, cy - k, x + k, cy + k );
+            SelectObject( dc, op ); SelectObject( dc, ob );
+            DeleteObject( b ); DeleteObject( pn );
+        }
+    }
+
+    /* footer: battery + edit + settings */
+    {
+        RECT line = L.footer;
+        HBRUSH b = CreateSolidBrush( ui_blend( bgc, fg, 4 ) );
+
+        FillRect( dc, &line, b );
+        DeleteObject( b );
+    }
+    ac_battery_text( t, ARRAY_SIZE(t), &pct );
+    ac_draw_icon( dc, ICO_BATTERY, ui_scale( 36 ), (L.footer.top + L.footer.bottom) / 2, fg, bgc, pct );
+    SetTextColor( dc, fg );
+    SetRect( &r, ui_scale( 60 ), L.footer.top, L.pencil.left, L.footer.bottom );
+    DrawTextW( dc, t, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX );
+    ac_draw_icon( dc, ICO_PENCIL, (L.pencil.left + L.pencil.right) / 2, (L.pencil.top + L.pencil.bottom) / 2, fg, bgc, 0 );
+    ac_draw_icon( dc, ICO_GEAR, (L.gear.left + L.gear.right) / 2, (L.gear.top + L.gear.bottom) / 2, fg, bgc, 0 );
+
+    /* border */
+    {
+        HBRUSH b = CreateSolidBrush( ui_blend( bgc, fg, 25 ) );
+        FrameRect( dc, &rc, b );
+        DeleteObject( b );
+    }
+
+    SelectObject( dc, old_font );
+    BitBlt( hdc, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY );
+    SelectObject( dc, old_bmp );
+    DeleteObject( bmp );
+    DeleteDC( dc );
+}
+
+static void ac_changed(void)
+{
+    if (tray_wnd && notif_shown) invalidate_rect( &notif_rc );
+    if (ac_wnd && IsWindowVisible( ac_wnd ))
+    {
+        struct ac_layout L;
+        ac_do_layout( &L );
+        SetWindowPos( ac_wnd, NULL, 0, 0, L.w, L.h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE );
+        InvalidateRect( ac_wnd, NULL, FALSE );
+    }
+}
+
+/* called when a tray balloon is about to be shown */
+static void ac_record( const WCHAR *title, const WCHAR *text )
+{
+    if (!text || !text[0]) return;
+    if (!title) title = L"";
+    if (ac_count && !lstrcmpW( ac_list[0].text, text ) && !lstrcmpW( ac_list[0].title, title )) return;
+    memmove( &ac_list[1], &ac_list[0], (AC_MAX - 1) * sizeof(ac_list[0]) );
+    lstrcpynW( ac_list[0].title, title, ARRAY_SIZE(ac_list[0].title) );
+    lstrcpynW( ac_list[0].text, text, ARRAY_SIZE(ac_list[0].text) );
+    GetLocalTime( &ac_list[0].time );
+    if (ac_count < AC_MAX) ac_count++;
+    ac_unread++;
+    ac_changed();
+}
+
+static BOOL ac_dnd(void)
+{
+    ac_load();
+    return ac_state[AC_DND];
+}
+
+static void ac_slider_set( const struct ac_layout *L, int i, int x )
+{
+    int v = (x - L->slider[i].left) * 100 / max( 1, L->slider[i].right - L->slider[i].left );
+
+    v = max( 0, min( 100, v ));
+    if (v == ac_slider[i]) return;
+    ac_slider[i] = v;
+    InvalidateRect( ac_wnd, &L->slider[i], FALSE );
+}
+
+static LRESULT CALLBACK ac_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    struct ac_layout L;
+    POINT pt = { (short)LOWORD( lp ), (short)HIWORD( lp ) };
+    int i;
+
+    switch (msg)
+    {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint( hwnd, &ps );
+        ac_paint( hwnd, hdc );
+        EndPaint( hwnd, &ps );
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        ac_do_layout( &L );
+        if (ac_drag >= 0) { ac_slider_set( &L, ac_drag, pt.x ); return 0; }
+        for (i = 0; i < AC_TILES; i++) if (PtInRect( &L.tile[i], pt )) break;
+        if (i == AC_TILES) i = -1;
+        if (i != ac_hot) { ac_hot = i; InvalidateRect( hwnd, NULL, FALSE ); }
+        return 0;
+    case WM_LBUTTONDOWN:
+        ac_do_layout( &L );
+        for (i = 0; i < AC_TILES; i++)
+            if (PtInRect( &L.tile[i], pt ))
+            {
+                ac_state[i] = !ac_state[i];
+                if (i == AC_FLIGHT && ac_state[i]) ac_state[AC_WIFI] = ac_state[AC_BT] = FALSE;
+                ac_save();
+                InvalidateRect( hwnd, NULL, FALSE );
+                return 0;
+            }
+        for (i = 0; i < 2; i++)
+        {
+            RECT hit = L.slider[i];
+            InflateRect( &hit, ui_scale( 10 ), 0 );
+            if (PtInRect( &hit, pt )) { ac_drag = i; SetCapture( hwnd ); ac_slider_set( &L, i, pt.x ); return 0; }
+        }
+        if (ac_count && PtInRect( &L.clear, pt )) { ac_count = 0; ac_changed(); return 0; }
+        for (i = 0; i < L.ncards; i++)
+            if (PtInRect( &L.card[i], pt ))
+            {
+                memmove( &ac_list[i], &ac_list[i + 1], (AC_MAX - 1 - i) * sizeof(ac_list[0]) );
+                ac_count--;
+                ac_changed();
+                return 0;
+            }
+        if (PtInRect( &L.gear, pt ) || PtInRect( &L.pencil, pt ))
+        {
+            ShowWindow( hwnd, SW_HIDE );
+            show_settings_window( NULL, SETTINGS_PAGE_TASKBAR );
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (ac_drag >= 0)
+        {
+            if (ac_drag == 1) ac_apply_volume();
+            ac_drag = -1;
+            ReleaseCapture();
+            ac_save();
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        ac_drag = -1;
+        return 0;
+    case WM_ACTIVATE:
+        if (LOWORD( wp ) == WA_INACTIVE) { ShowWindow( hwnd, SW_HIDE ); if (tray_wnd) invalidate_rect( &notif_rc ); }
+        return 0;
+    case WM_CLOSE:
+        ShowWindow( hwnd, SW_HIDE );
+        return 0;
+    case WM_DESTROY:
+        if (ac_wnd == hwnd) ac_wnd = NULL;
+        return 0;
+    }
+    return DefWindowProcW( hwnd, msg, wp, lp );
+}
+
+static void toggle_action_center(void)
+{
+    struct ac_layout L;
+
+    ac_load();
+    if (ac_wnd && IsWindowVisible( ac_wnd ))
+    {
+        ShowWindow( ac_wnd, SW_HIDE );
+        invalidate_rect( &notif_rc );
+        return;
+    }
+    if (ac_wnd) DestroyWindow( ac_wnd );        /* rebuilt so colours follow the settings */
+    ac_do_layout( &L );
+    ac_wnd = CreateWindowExW( WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"WineActionCenter", NULL,
+                              WS_POPUP | WS_CLIPCHILDREN, 0, 0, L.w, L.h, NULL, NULL,
+                              GetModuleHandleW( NULL ), NULL );
+    if (!ac_wnd) return;
+    ac_unread = 0;
+    position_flyout( ac_wnd, &notif_rc );
+    ShowWindow( ac_wnd, SW_SHOW );
+    SetForegroundWindow( ac_wnd );
+    invalidate_rect( &notif_rc );
 }
 
 /* ------------------------------------------------------------------ */
@@ -2820,6 +3414,7 @@ static void on_click( const struct hit *h )
     case HIT_PIN:   launch_pin( h->index ); break;
     case HIT_APP:   click_app( h->app->hwnd ); break;
     case HIT_CLOCK: toggle_calendar(); break;
+    case HIT_NOTIF: toggle_action_center(); break;
     case HIT_DESK:  toggle_show_desktop(); break;
     }
 }
@@ -3093,6 +3688,85 @@ void taskbar_window_destroyed( HWND hwnd )
     }
 }
 
+/* ---- "show windows behind the bar": the picture under the bar is captured from the screen while the bar is
+ * hidden for a moment, only after the windows under it changed (opened, moved, closed, re-ordered). ---- */
+
+static BOOL CALLBACK behind_sig_enum( HWND hwnd, LPARAM lp )
+{
+    DWORD *sig = (DWORD *)lp, pid;
+    RECT r, dummy;
+
+    if (hwnd == tray_wnd || !IsWindowVisible( hwnd ) || IsIconic( hwnd )) return TRUE;
+    GetWindowThreadProcessId( hwnd, &pid );
+    if (pid == GetCurrentProcessId() && (GetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_TOPMOST)) return TRUE;  /* our own bars / flyouts */
+    GetWindowRect( hwnd, &r );
+    if (!IntersectRect( &dummy, &r, &bar_rect )) return TRUE;
+    *sig = *sig * 31 + (DWORD)(UINT_PTR)hwnd;
+    *sig = *sig * 31 + r.left + r.top * 7 + r.right * 13 + r.bottom * 17;
+    return TRUE;
+}
+
+static void capture_behind(void)
+{
+    HDC scr;
+    DWORD end;
+    RECT rc = bar_rect;
+
+    if (cw <= 0 || ch <= 0 || !ui_canvas_resize( &behind_cv, cw, ch )) return;
+    behind_in_capture = TRUE;
+    SetWindowPos( tray_wnd, NULL, 0, 0, 0, 0,
+                  SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE );
+    end = GetTickCount() + 90;                         /* give the windows below time to repaint */
+    do
+    {
+        MSG m;
+        while (PeekMessageW( &m, NULL, WM_PAINT, WM_PAINT, PM_REMOVE )) DispatchMessageW( &m );
+        Sleep( 15 );
+    } while ((int)(end - GetTickCount()) > 0);
+    if ((scr = GetDC( NULL )))
+    {
+        BitBlt( behind_cv.dc, 0, 0, cw, ch, scr, rc.left, rc.top, SRCCOPY );
+        ReleaseDC( NULL, scr );
+        GdiFlush();
+    }
+    SetWindowPos( tray_wnd, NULL, 0, 0, 0, 0,
+                  SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE );
+    behind_in_capture = FALSE;
+    behind_rc = rc;
+    behind_valid = !ui_canvas_looks_blank( &behind_cv );   /* a driver that cannot capture: keep the wallpaper */
+    bg_valid = FALSE;
+    redraw_all();
+}
+
+static void behind_poll(void)
+{
+    DWORD sig = 0, now = GetTickCount();
+
+    if (!tb_cfg.show_behind || (!tb_cfg.glass && tb_cfg.transparency <= 0))
+    {
+        if (behind_valid) { behind_valid = FALSE; bg_valid = FALSE; }
+        return;
+    }
+    if (behind_in_capture || hidden || menu_active || dragging || resizing) return;
+    if (start_panel_visible() || (ac_wnd && IsWindowVisible( ac_wnd )) || (cal_wnd && IsWindowVisible( cal_wnd ))) return;
+
+    EnumWindows( behind_sig_enum, (LPARAM)&sig );
+    if (sig != behind_sig || !EqualRect( &behind_rc, &bar_rect ))
+    {
+        behind_sig = sig;
+        behind_tick = now;
+        behind_dirty = TRUE;
+        return;
+    }
+    if (now - behind_tick >= 400 &&                                     /* windows settled */
+        (behind_dirty || (!behind_valid && (int)(now - behind_next_try) >= 0)))
+    {
+        behind_dirty = FALSE;
+        behind_next_try = now + 10000;                                  /* retry a blank capture only rarely */
+        capture_behind();
+    }
+}
+
 void taskbar_sync(void)
 {
     struct app_item *app, *next;
@@ -3102,6 +3776,7 @@ void taskbar_sync(void)
     DWORD now = GetTickCount();
 
     if (!tray_wnd) return;
+    behind_poll();
     fg = GetAncestor( GetForegroundWindow(), GA_ROOTOWNER );
 
     LIST_FOR_EACH_ENTRY_SAFE( app, next, &apps, struct app_item, entry )
@@ -3439,6 +4114,14 @@ void taskbar_init( HWND hwnd )
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW( NULL, (LPCWSTR)IDC_ARROW );
     wc.lpszClassName = L"WineTaskbarCalendar";
+    RegisterClassExW( &wc );
+
+    memset( &wc, 0, sizeof(wc) );
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = ac_proc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW( NULL, (LPCWSTR)IDC_ARROW );
+    wc.lpszClassName = L"WineActionCenter";
     RegisterClassExW( &wc );
 
     font_ui    = ui_create_font( ui_scale( 12 ), FW_NORMAL );

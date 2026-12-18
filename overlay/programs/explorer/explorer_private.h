@@ -141,6 +141,12 @@ struct tb_settings
     int      sp_user_name_size;    /* 10..28 */
     WCHAR    sp_user_name[64];     /* empty = the Windows user name */
     WCHAR    sp_user_image[MAX_PATH];
+    int      sp_transparency;      /* 0..90: how see-through the Start panel background is */
+    BOOL     sp_use_color;         /* use sp_color instead of the taskbar colour */
+    COLORREF sp_color;
+    WCHAR    sp_bg_image[MAX_PATH];/* optional background picture (empty = none) */
+    int      sp_bg_alpha;          /* 5..100: strength of the picture */
+    int      el_dx[16], el_dy[16], el_dw[16], el_dh[16];   /* layout editor: offset / size change per element (96 dpi px) */
     int      link_count;
     WCHAR    links[TB_MAX_LINKS][MAX_PATH];   /* "@token" entries or paths */
 
@@ -171,6 +177,7 @@ extern void tb_pins_save(void);
 extern void tb_tiles_save(void);
 extern BOOL tb_pin_add( const WCHAR *path );
 extern void tb_pin_remove( int index );
+extern void tb_pin_move( int index, int delta );
 extern BOOL tb_tile_add( const WCHAR *path );
 extern BOOL tb_link_add( const WCHAR *path );
 extern void tb_link_remove( int index );
@@ -200,10 +207,18 @@ struct ui_canvas
     int     w, h;
 };
 
-#define UI_ARGB_SIZE_MAX 128
+#define UI_ARGB_SIZE_MAX 512
 
 extern int      ui_dpi(void);
 extern int      ui_scale( int value );
+
+/* layout editor: taskbar elements 0..4, Start panel elements 8..12 */
+enum { EL_TB_START, EL_TB_TRAY, EL_TB_CLOCK, EL_TB_NOTIF, EL_TB_DESK,
+       EL_SP_USER = 8, EL_SP_SEARCH, EL_SP_LIST, EL_SP_TILES, EL_SP_LINKS, EL_COUNT = 16 };
+extern void     ui_el_apply( int id, RECT *rc );                         /* apply the saved offset / size to an automatic rect */
+extern void     ui_el_drag( int id, int dx_px, int dy_px, BOOL resize ); /* device-pixel change while dragging */
+extern void     ui_el_reset( int id );                                   /* id < 0: every element */
+extern int      ui_el_hit( const RECT *rc, int x, int y, BOOL *corner ); /* 1 if inside; corner = bottom-right handle */
 extern HFONT    ui_create_font( int height_px, int weight );
 extern COLORREF ui_blend( COLORREF a, COLORREF b, int pct_b );
 extern int      ui_luma( COLORREF c );
@@ -288,6 +303,7 @@ extern BOOL show_start_panel( HWND owner );             /* FALSE: use classic me
 extern void hide_start_panel(void);
 extern BOOL start_panel_visible(void);
 extern void start_panel_keep_on_top(void);
+extern void start_panel_edit_layout(void);
 extern void startpanel_settings_changed(void);
 
 #define SETTINGS_PAGE_HOME      (-1)

@@ -143,6 +143,12 @@ static int list_scroll, tiles_scroll, links_scroll;
 static struct hit hot;
 static int sel_vis = -1;
 static BOOL bar_expanded, menu_open, tracking, sb_dragging;
+
+/* layout editor: drag an element of the panel to move it, drag its bottom-right corner to resize it */
+static BOOL sp_edit, sp_ed_move, sp_ed_size;
+static int sp_ed_el = -1;
+static POINT sp_ed_last;
+static int sp_edit_pick( int x, int y, BOOL *corner );
 static BOOL pan_pending, panning;           /* drag the app list with the mouse or a finger */
 static POINT pan_origin;
 static int pan_start_scroll;
@@ -178,8 +184,9 @@ static void mirror_rect( RECT *rc )
 
 static COLORREF panel_bg(void)
 {
-    COLORREF base = tb_base_color();
+    COLORREF base = tb_cfg.sp_use_color ? tb_cfg.sp_color : tb_base_color();
 
+    if (tb_cfg.sp_use_color) return base;
     return ui_blend( base, ui_luma( base ) > 150 ? RGB(255,255,255) : RGB(0,0,0), 14 );
 }
 
@@ -887,7 +894,7 @@ static void layout_panel(void)
     case SP_VIEW_TILES: wl = S( 360 ); break;
     default:            wl = S( 296 ); break;
     }
-    bar_w = S( 48 );
+    bar_w = (bar_expanded && power_vertical()) ? S( 200 ) : S( 48 );   /* expanded strip pushes the content aside */
     avail_h = sh - (tb_is_horizontal() ? tb_cfg.thickness : 0) - S( 8 );
 
     for (ncols = 3; ncols > 0; ncols--)
@@ -921,10 +928,6 @@ static void layout_panel(void)
     default:              r_bar_base.top = panel_h - bar_t; C.bottom = panel_h - bar_t; break;
     }
     r_bar = r_bar_base;
-    if (bar_expanded && power_vertical())          /* expanded strip overlays the content */
-    {
-        if (pos == SP_POWER_LEFT) r_bar.right = S( 240 ); else r_bar.left = panel_w - S( 240 );
-    }
 
     /* user section on top of the content */
     SetRectEmpty( &r_user );
@@ -1023,6 +1026,13 @@ static void layout_panel(void)
         mirror_rect( &r_khdr ); mirror_rect( &r_kbody );
     }
 
+    /* the user's own offsets / sizes (layout editor); the cells below follow the moved bodies */
+    ui_el_apply( EL_SP_USER,   &r_user );
+    ui_el_apply( EL_SP_SEARCH, &r_search );
+    ui_el_apply( EL_SP_LIST,   &r_lbody );
+    ui_el_apply( EL_SP_TILES,  &r_tbody );
+    ui_el_apply( EL_SP_LINKS,  &r_kbody );
+
     if (edit)
     {
         if (show_search)
@@ -1040,6 +1050,41 @@ static void layout_panel(void)
 /* ---- liquid glass: only the panel BACKGROUND is glass (blurred wallpaper + tint + light edge).
  * Icons, tiles, text and glyphs are drawn afterwards, on top, completely unchanged. ---- */
 static struct ui_canvas glass_cv;
+
+/* optional background picture: scaled to cover the panel, blended with sp_bg_alpha */
+static DWORD *bgp_argb;
+static int bgp_size;
+static WCHAR bgp_path[MAX_PATH];
+
+static void draw_bg_picture( struct ui_canvas *c, int w, int h )
+{
+    int x, y, side;
+
+    if (!tb_cfg.sp_bg_image[0]) return;
+    if (!bgp_argb || lstrcmpW( bgp_path, tb_cfg.sp_bg_image ))
+    {
+        free( bgp_argb );
+        bgp_size = 256;
+        bgp_argb = malloc( (size_t)bgp_size * bgp_size * sizeof(DWORD) );
+        lstrcpynW( bgp_path, tb_cfg.sp_bg_image, MAX_PATH );
+        if (!bgp_argb || !ui_load_image_argb( tb_cfg.sp_bg_image, bgp_size, bgp_argb ))
+        {
+            free( bgp_argb );
+            bgp_argb = NULL;
+            return;
+        }
+    }
+    side = max( w, h );
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++)
+        {
+            DWORD p = bgp_argb[(y * bgp_size / side) * bgp_size + (x * bgp_size / side)];
+            DWORD a = (p >> 24) * tb_cfg.sp_bg_alpha / 100;
+
+            p = (p & 0x00ffffff) | (a << 24);
+            ui_blend_argb( c, x, y, &p, 1, 1 );
+        }
+}
 static BOOL glass_valid;
 static int glass_x, glass_y;
 
@@ -1047,7 +1092,7 @@ static void rebuild_glass( int x, int y )
 {
     RECT all, strip;
     COLORREF base = panel_bg();
-    int transp = max( 35, tb_cfg.transparency ), alpha = 255 * (100 - transp) / 100;
+    int transp = tb_cfg.sp_transparency, alpha = 255 * (100 - transp) / 100;
 
     glass_valid = FALSE;
     if (!tb_cfg.sp_glass || panel_w <= 0 || panel_h <= 0) return;
@@ -1077,6 +1122,7 @@ static void rebuild_glass( int x, int y )
 
     ui_box_blur( &glass_cv, max( 2, tb_cfg.glass_blur ));
     ui_fill( &glass_cv, &all, base, alpha );
+    draw_bg_picture( &glass_cv, panel_w, panel_h );
 
     /* soft light falling from the top, plus specular rim lines */
     strip = all; strip.bottom = max( 4, panel_h * 40 / 100 );
@@ -1123,6 +1169,7 @@ static void position_panel(void)
 static void close_panel(void)
 {
     if (!panel) return;
+    if (sp_edit) return;                 /* the layout editor keeps the panel open */
     ShowWindow( panel, SW_HIDE );
     KillTimer( panel, TIMER_WATCH );
     bar_expanded = FALSE;
@@ -1577,7 +1624,8 @@ static void paint_panel( HDC hdc )
     }
     else
     {
-        ui_fill( &cv, &all, bg, 255 );
+        ui_fill( &cv, &all, bg, 255 * (100 - tb_cfg.sp_transparency / 2) / 100 );
+        draw_bg_picture( &cv, panel_w, panel_h );
         ui_fill( &cv, &r_bar, bar_bg, 255 );
     }
     if (bar_expanded && power_vertical()) ui_fill( &cv, &r_bar, bg, 40 );
@@ -1925,6 +1973,27 @@ static void paint_panel( HDC hdc )
         }
     }
 
+    if (sp_edit)
+    {
+        RECT *els[5] = { &r_user, &r_search, &r_lbody, &r_tbody, &r_kbody };
+        int k;
+
+        for (k = 0; k < 5; k++)
+        {
+            RECT e = *els[k], s;
+            int hs = S( 9 ), t = (EL_SP_USER + k == sp_ed_el) ? 3 : 2;
+
+            if (IsRectEmpty( &e )) continue;
+            s = e; s.bottom = s.top + t;    ui_fill( &cv, &s, tb_cfg.accent, 255 );
+            s = e; s.top = s.bottom - t;    ui_fill( &cv, &s, tb_cfg.accent, 255 );
+            s = e; s.right = s.left + t;    ui_fill( &cv, &s, tb_cfg.accent, 255 );
+            s = e; s.left = s.right - t;    ui_fill( &cv, &s, tb_cfg.accent, 255 );
+            SetRect( &s, e.right - hs, e.bottom - hs, e.right, e.bottom );
+            ui_fill( &cv, &s, RGB(255,255,255), 255 );
+        }
+        GdiFlush();
+    }
+
     BitBlt( hdc, 0, 0, panel_w, panel_h, cv.dc, 0, 0, SRCCOPY );
     (void)y;
 }
@@ -2092,7 +2161,7 @@ static LRESULT CALLBACK edit_subproc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp 
         case VK_DOWN:   move_selection( +1 ); return 0;
         case VK_UP:     move_selection( -1 ); return 0;
         case VK_RETURN: commit_selection(); return 0;
-        case VK_ESCAPE: close_panel(); return 0;
+        case VK_ESCAPE: sp_edit = FALSE; close_panel(); return 0;
         }
         break;
     case WM_CHAR:
@@ -2246,6 +2315,20 @@ static LRESULT CALLBACK panel_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
     {
         int x = (short)LOWORD( lp ), y = (short)HIWORD( lp );
 
+        if (sp_edit)
+        {
+            BOOL corner;
+
+            sp_ed_el = sp_edit_pick( x, y, &corner );
+            if (sp_ed_el >= 0)
+            {
+                sp_ed_move = !corner; sp_ed_size = corner;
+                sp_ed_last.x = x; sp_ed_last.y = y;
+                SetCapture( hwnd );
+            }
+            InvalidateRect( hwnd, NULL, FALSE );
+            return 0;
+        }
         if (edit && IsWindowVisible( edit ) && pt_in( &r_search, x, y )) { SetFocus( edit ); return 0; }
         if (in_scrollbar( x, y ))
         {
@@ -2285,6 +2368,17 @@ static LRESULT CALLBACK panel_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
     {
         int x = (short)LOWORD( lp ), y = (short)HIWORD( lp );
 
+        if (sp_edit)
+        {
+            if (sp_ed_move || sp_ed_size)
+            {
+                ui_el_drag( sp_ed_el, x - sp_ed_last.x, y - sp_ed_last.y, sp_ed_size );
+                sp_ed_last.x = x; sp_ed_last.y = y;
+                layout_panel();
+                InvalidateRect( hwnd, NULL, FALSE );
+            }
+            return 0;
+        }
         if (!tracking)
         {
             TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
@@ -2330,6 +2424,11 @@ static LRESULT CALLBACK panel_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
         return 0;
 
     case WM_LBUTTONUP:
+        if (sp_edit)
+        {
+            if (sp_ed_move || sp_ed_size) { sp_ed_move = sp_ed_size = FALSE; ReleaseCapture(); tb_settings_save(); }
+            return 0;
+        }
     {
         int x = (short)LOWORD( lp ), y = (short)HIWORD( lp );
 
@@ -2396,8 +2495,32 @@ static LRESULT CALLBACK panel_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
     {
         int x = (short)LOWORD( lp ), y = (short)HIWORD( lp );
         POINT screen = { x, y };
-        struct hit h = hit_test( x, y );
+        struct hit h;
 
+        if (sp_edit)
+        {
+            HMENU m = CreatePopupMenu();
+            BOOL corner;
+            int el = sp_edit_pick( x, y, &corner ), cmd;
+
+            ClientToScreen( hwnd, &screen );
+            if (el >= 0) { AppendMenuW( m, MF_STRING, ID_TB_EL_RESET, L"Reset this element" ); AppendMenuW( m, MF_SEPARATOR, 0, NULL ); }
+            AppendMenuW( m, MF_STRING, ID_TB_EL_RESET_ALL, L"Reset all elements" );
+            AppendMenuW( m, MF_STRING, ID_TB_EDIT_DONE, L"Done editing" );
+            menu_open = TRUE;
+            cmd = ui_track_menu( m, TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, screen.x, screen.y, hwnd );
+            menu_open = FALSE;
+            DestroyMenu( m );
+            if (cmd == ID_TB_EL_RESET) ui_el_reset( el );
+            else if (cmd == ID_TB_EL_RESET_ALL) ui_el_reset( -1 );
+            else if (cmd == ID_TB_EDIT_DONE) sp_edit = FALSE;
+            else return 0;
+            tb_settings_save();
+            layout_panel();
+            InvalidateRect( hwnd, NULL, FALSE );
+            return 0;
+        }
+        h = hit_test( x, y );
         ClientToScreen( hwnd, &screen );
         if (h.kind == HIT_APP) show_row_menu( h.index, screen );
         else if (h.kind == HIT_TILE) show_tile_menu( h.index, screen );
@@ -2424,7 +2547,7 @@ static LRESULT CALLBACK panel_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
     case WM_KEYDOWN:
         switch (wp)
         {
-        case VK_ESCAPE: close_panel(); return 0;
+        case VK_ESCAPE: sp_edit = FALSE; close_panel(); return 0;
         case VK_DOWN:   move_selection( +1 ); return 0;
         case VK_UP:     move_selection( -1 ); return 0;
         case VK_RETURN: commit_selection(); return 0;
@@ -2505,6 +2628,17 @@ static void force_foreground( HWND hwnd )
     if (attached) AttachThreadInput( me, other, FALSE );
 }
 
+static int sp_edit_pick( int x, int y, BOOL *corner )
+{
+    RECT *els[5] = { &r_user, &r_search, &r_lbody, &r_tbody, &r_kbody };
+    int k;
+
+    if (corner) *corner = FALSE;
+    for (k = 4; k >= 0; k--)
+        if (ui_el_hit( els[k], x, y, corner )) return EL_SP_USER + k;
+    return -1;
+}
+
 BOOL show_start_panel( HWND owner )
 {
     if (tb_cfg.classic_start) return FALSE;
@@ -2529,6 +2663,16 @@ BOOL show_start_panel( HWND owner )
     SetTimer( panel, TIMER_WATCH, WATCH_MS, NULL );
     InvalidateRect( panel, NULL, FALSE );
     return TRUE;
+}
+
+/* opened from the taskbar menus: the panel stays up while its elements are moved and resized */
+void start_panel_edit_layout(void)
+{
+    sp_edit = FALSE;
+    if (!show_start_panel( NULL )) return;
+    sp_edit = TRUE;
+    sp_ed_el = -1;
+    InvalidateRect( panel, NULL, FALSE );
 }
 
 /* called by tb_settings_apply(): layout, colours, tiles, picture may have changed */

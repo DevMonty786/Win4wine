@@ -42,6 +42,12 @@
 #define ID_TB_SHOWDESK            2005
 #define ID_TB_TASKMGR             2006
 #define ID_TB_CLOCKSET            2007
+#define ID_TB_EDITLAYOUT          2008
+#define ID_TB_EDIT_DONE           2009
+#define ID_TB_EL_RESET            2014
+#define ID_TB_EL_RESET_ALL        2015
+#define ID_TB_EL_TOGGLE           2016
+#define ID_SP_EDITLAYOUT          2017
 /* keep in the same order as the TB_EDGE_* enum: bottom, top, left, right */
 #define ID_TB_POS_BOTTOM          2010
 #define ID_TB_POS_TOP             2011
@@ -56,6 +62,8 @@
 #define ID_APP_PIN                2104
 #define ID_PIN_OPEN               2110
 #define ID_PIN_UNPIN              2111
+#define ID_PIN_EARLIER            2118
+#define ID_PIN_LATER              2119
 
 /* start panel context-menu commands (startpanel.c) */
 #define ID_SP_OPEN                2200

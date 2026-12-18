@@ -1254,6 +1254,46 @@ static int  drag_grab;           /* cursor offset inside the dragged item (main 
 static int  drag_cursor;         /* cursor position on the main axis, client coords */
 static BOOL resizing;
 
+/* ---- layout editor (taskbar): drag an element to move it, drag its bottom-right corner to resize ---- */
+static BOOL edit_mode, edit_moving, edit_sizing;
+static int edit_el = -1;
+static POINT edit_last;
+
+static RECT *edit_rect( int el )
+{
+    switch (el)
+    {
+    case EL_TB_START: return &start_rc;
+    case EL_TB_TRAY:  return &tray_rc;
+    case EL_TB_CLOCK: return &clock_rc;
+    case EL_TB_NOTIF: return &notif_rc;
+    case EL_TB_DESK:  return &desk_rc;
+    }
+    return NULL;
+}
+
+static BOOL edit_el_shown( int el )
+{
+    switch (el)
+    {
+    case EL_TB_TRAY:  return tb_cfg.show_tray;
+    case EL_TB_CLOCK: return clock_shown;
+    case EL_TB_NOTIF: return notif_shown;
+    case EL_TB_DESK:  return desk_shown;
+    }
+    return TRUE;
+}
+
+static int edit_pick( int x, int y, BOOL *corner )
+{
+    int el;
+
+    if (corner) *corner = FALSE;
+    for (el = EL_TB_DESK; el >= EL_TB_START; el--)    /* later = drawn on top */
+        if (edit_el_shown( el ) && ui_el_hit( edit_rect( el ), x, y, corner )) return el;
+    return -1;
+}
+
 static HWND shown_by_desktop_btn[128];
 static int  nb_desktop_hidden;
 static BOOL desktop_shown;
@@ -1792,6 +1832,13 @@ static void layout_taskbar(void)
         count++;
     }
 
+    /* layout editor: the user's own offsets / sizes on top of the automatic layout */
+    ui_el_apply( EL_TB_START, &start_rc );
+    ui_el_apply( EL_TB_TRAY,  &tray_rc );
+    if (clock_shown) ui_el_apply( EL_TB_CLOCK, &clock_rc );
+    if (notif_shown) ui_el_apply( EL_TB_NOTIF, &notif_rc );
+    if (desk_shown)  ui_el_apply( EL_TB_DESK,  &desk_rc );
+
     /* tray icons are child windows: move them only if their area changed */
     if (n_tray != last_tray_count || !EqualRect( &tray_rc, &last_tray_rc ))
     {
@@ -2186,6 +2233,38 @@ static void paint_bar( HDC hdc, const RECT *clip )
         }
     }
     SelectObject( bb.dc, old_font );
+
+    if (edit_mode)
+    {
+        static const WCHAR hint[] = L"Layout editor: drag to move, drag a corner to resize, right-click for options";
+        HBRUSH frame = CreateSolidBrush( tb_cfg.accent ), hb = CreateSolidBrush( RGB(255,255,255) );
+        int el;
+
+        for (el = EL_TB_START; el <= EL_TB_DESK; el++)
+        {
+            RECT e = *edit_rect( el ), hnd;
+            int hs = ui_scale( 8 );
+
+            if (!edit_el_shown( el ) || IsRectEmpty( &e )) continue;
+            FrameRect( bb.dc, &e, frame );
+            if (el == edit_el) { InflateRect( &e, -1, -1 ); FrameRect( bb.dc, &e, frame ); }
+            SetRect( &hnd, e.right - hs, e.bottom - hs, e.right, e.bottom );
+            FillRect( bb.dc, &hnd, hb );
+            FrameRect( bb.dc, &hnd, frame );
+        }
+        DeleteObject( frame );
+        DeleteObject( hb );
+        if (tb_is_horizontal() && cw > ui_scale( 520 ))
+        {
+            RECT t;
+
+            SetRect( &t, ui_scale( 4 ), 0, cw, ui_scale( 14 ) );
+            SetBkMode( bb.dc, TRANSPARENT );
+            SetTextColor( bb.dc, tb_cfg.accent );
+            SelectObject( bb.dc, font_small );
+            DrawTextW( bb.dc, hint, -1, &t, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX );
+        }
+    }
 
     BitBlt( hdc, clip->left, clip->top, clip->right - clip->left, clip->bottom - clip->top,
             bb.dc, clip->left, clip->top, SRCCOPY );
@@ -3221,6 +3300,8 @@ static void handle_bar_command( int cmd )
     {
     case ID_TB_SETTINGS:  show_settings_window( tray_wnd, SETTINGS_PAGE_TASKBAR ); return;
     case ID_TB_CLOCKSET:  show_settings_window( tray_wnd, SETTINGS_PAGE_CLOCK ); return;
+    case ID_TB_EDITLAYOUT: edit_mode = TRUE; edit_el = -1; InvalidateRect( tray_wnd, NULL, FALSE ); return;
+    case ID_SP_EDITLAYOUT: start_panel_edit_layout(); return;
     case ID_TB_TASKMGR:   run_simple( L"taskmgr.exe" ); return;
     case ID_START_EXPLORER:
     {
@@ -3263,6 +3344,8 @@ static void show_bar_menu( POINT cursor )
     AppendMenuW( menu, MF_STRING, ID_TB_TASKMGR, L"Task Manager" );
     AppendMenuW( menu, MF_STRING, ID_TB_CLOCKSET, L"Adjust date/time" );
     AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
+    AppendMenuW( menu, MF_STRING, ID_TB_EDITLAYOUT, L"Edit layout (move / resize elements)" );
+    AppendMenuW( menu, MF_STRING, ID_SP_EDITLAYOUT, L"Edit Start panel layout" );
     if (!LoadStringW( NULL, IDS_TASKBAR_SETTINGS_MENU, label, ARRAY_SIZE(label) ))
         lstrcpyW( label, L"Taskbar settings..." );
     AppendMenuW( menu, MF_STRING, ID_TB_SETTINGS, label );
@@ -3280,6 +3363,8 @@ static void show_start_menu_context( POINT cursor )
     AppendMenuW( menu, MF_STRING, ID_START_CONTROL, L"Control Panel" );
     AppendMenuW( menu, MF_STRING, ID_TB_TASKMGR, L"Task Manager" );
     AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
+    AppendMenuW( menu, MF_STRING, ID_TB_EDITLAYOUT, L"Edit taskbar layout" );
+    AppendMenuW( menu, MF_STRING, ID_SP_EDITLAYOUT, L"Edit Start panel layout" );
     if (!LoadStringW( NULL, IDS_TASKBAR_SETTINGS_MENU, label, ARRAY_SIZE(label) ))
         lstrcpyW( label, L"Taskbar settings..." );
     AppendMenuW( menu, MF_STRING, ID_TB_SETTINGS, label );
@@ -3363,6 +3448,8 @@ static void show_pin_menu( int index, POINT cursor )
 
     AppendMenuW( menu, MF_STRING, ID_PIN_OPEN, L"Open" );
     AppendMenuW( menu, MF_STRING, ID_PIN_UNPIN, L"Unpin from taskbar" );
+    AppendMenuW( menu, MF_STRING | (index == 0 ? MF_GRAYED : 0), ID_PIN_EARLIER, L"Move earlier" );
+    AppendMenuW( menu, MF_STRING | (index >= tb_cfg.pin_count - 1 ? MF_GRAYED : 0), ID_PIN_LATER, L"Move later" );
     AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
     AppendMenuW( menu, MF_STRING, ID_SHARED_ICON, L"Change icon..." );
     AppendMenuW( menu, MF_STRING, ID_SHARED_ICON_RESET, L"Use the original icon" );
@@ -3386,6 +3473,11 @@ static void show_pin_menu( int index, POINT cursor )
 
         if (ui_fake_app_create( tray_wnd, CSIDL_PROGRAMS, lnk, ARRAY_SIZE(lnk) ) && tb_pin_add( lnk ))
             relayout_after_pin_change();
+    }
+    else if (cmd == ID_PIN_EARLIER || cmd == ID_PIN_LATER)
+    {
+        tb_pin_move( index, cmd == ID_PIN_EARLIER ? -1 : 1 );
+        relayout_after_pin_change();
     }
     else if (cmd == ID_PIN_OPEN) launch_pin( index );
     else if (cmd == ID_PIN_UNPIN)
@@ -3567,6 +3659,17 @@ static void on_mouse_move( int x, int y )
         if (TrackMouseEvent( &tme )) tracking_leave = TRUE;
     }
 
+    if (edit_mode)
+    {
+        if (edit_moving || edit_sizing)
+        {
+            ui_el_drag( edit_el, x - edit_last.x, y - edit_last.y, edit_sizing );
+            edit_last.x = x; edit_last.y = y;
+            layout_taskbar();
+            InvalidateRect( tray_wnd, NULL, FALSE );
+        }
+        return;
+    }
     if (resizing) { do_resize(); return; }
 
     if (pressed.kind == HIT_APP || pressed.kind == HIT_PIN)
@@ -3588,6 +3691,21 @@ static void on_button_down( int x, int y )
 {
     struct hit h;
 
+    if (edit_mode)
+    {
+        BOOL corner;
+
+        edit_el = edit_pick( x, y, &corner );
+        if (edit_el >= 0)
+        {
+            edit_moving = !corner;
+            edit_sizing = corner;
+            edit_last.x = x; edit_last.y = y;
+            SetCapture( tray_wnd );
+        }
+        InvalidateRect( tray_wnd, NULL, FALSE );
+        return;
+    }
     hit_test( x, y, &h );
     if (h.kind == HIT_EDGE)
     {
@@ -3608,6 +3726,18 @@ static void on_button_up( int x, int y )
 {
     struct hit h, was = pressed;
     BOOL was_dragging = dragging, was_resizing = resizing;
+
+    if (edit_mode)
+    {
+        if (edit_moving || edit_sizing)
+        {
+            edit_moving = edit_sizing = FALSE;
+            ReleaseCapture();
+            tb_settings_save();
+            settings_window_sync();
+        }
+        return;
+    }
 
     if (!was_resizing && pressed.kind == HIT_NONE) return;
 
@@ -3636,6 +3766,41 @@ static void on_button_right( int x, int y )
     POINT cursor = { x, y };
 
     ClientToScreen( tray_wnd, &cursor );
+    if (edit_mode)
+    {
+        HMENU menu = CreatePopupMenu();
+        BOOL corner;
+        int el = edit_pick( x, y, &corner ), cmd;
+
+        if (el >= 0)
+        {
+            AppendMenuW( menu, MF_STRING, ID_TB_EL_RESET, L"Reset this element" );
+            if (el != EL_TB_START)
+                AppendMenuW( menu, MF_STRING, ID_TB_EL_TOGGLE, L"Hide this element" );
+            AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
+        }
+        AppendMenuW( menu, MF_STRING, ID_TB_EL_RESET_ALL, L"Reset all elements" );
+        AppendMenuW( menu, MF_STRING, ID_TB_EDIT_DONE, L"Done editing" );
+        cmd = track_menu( menu, cursor );
+        DestroyMenu( menu );
+        switch (cmd)
+        {
+        case ID_TB_EL_RESET:     ui_el_reset( el ); break;
+        case ID_TB_EL_RESET_ALL: ui_el_reset( -1 ); break;
+        case ID_TB_EL_TOGGLE:
+            if (el == EL_TB_TRAY) tb_cfg.show_tray = FALSE;
+            else if (el == EL_TB_CLOCK) tb_cfg.show_clock = FALSE;
+            else if (el == EL_TB_NOTIF) tb_cfg.show_notif_btn = FALSE;
+            else if (el == EL_TB_DESK) tb_cfg.show_desktop_btn = FALSE;
+            break;
+        case ID_TB_EDIT_DONE:    edit_mode = FALSE; break;
+        default: return;
+        }
+        tb_settings_apply();
+        settings_window_sync();
+        InvalidateRect( tray_wnd, NULL, FALSE );
+        return;
+    }
     hit_test( x, y, &h );
 
     switch (h.kind)
@@ -3868,7 +4033,10 @@ static BOOL covered_by_other( HWND wnd )
 static void keep_on_top(void)
 {
     if (!tray_wnd) return;
-    if (tb_cfg.always_on_top && !hidden && IsWindowVisible( tray_wnd ) && covered_by_other( tray_wnd ))
+    /* the bar must always be in the topmost band; also re-assert it when a window of ours (File Explorer,
+     * settings) or any other program ended up above it, or when the flag was lost */
+    if (tb_cfg.always_on_top && !hidden && IsWindowVisible( tray_wnd ) &&
+        (!(GetWindowLongW( tray_wnd, GWL_EXSTYLE ) & WS_EX_TOPMOST) || covered_by_other( tray_wnd )))
         SetWindowPos( tray_wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
     if (hidden && reveal_wnd && IsWindowVisible( reveal_wnd ) && covered_by_other( reveal_wnd ))
         SetWindowPos( reveal_wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );

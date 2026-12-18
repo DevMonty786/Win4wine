@@ -3613,6 +3613,11 @@ void tb_settings_defaults(void)
     tb_cfg.sp_power_attach      = FALSE;
     tb_cfg.sp_show_user         = TRUE;
     tb_cfg.sp_glass             = TRUE;
+    tb_cfg.sp_transparency      = 40;
+    tb_cfg.sp_use_color         = FALSE;
+    tb_cfg.sp_color             = RGB(32,32,40);
+    tb_cfg.sp_bg_image[0]       = 0;
+    tb_cfg.sp_bg_alpha          = 60;
     tb_cfg.sp_user_size         = 48;
     tb_cfg.sp_user_shape        = SP_SHAPE_CIRCLE;
     tb_cfg.sp_user_name_size    = 14;
@@ -3747,6 +3752,29 @@ void tb_settings_load(void)
     read_bool( key, L"SpPowerAttach",     &tb_cfg.sp_power_attach );
     read_bool( key, L"SpShowUser",        &tb_cfg.sp_show_user );
     read_bool( key, L"SpGlass",           &tb_cfg.sp_glass );
+    read_int( key, L"SpTransparency",     &tb_cfg.sp_transparency, 0, 90 );
+    {
+        int i;
+        WCHAR nm[24];
+
+        for (i = 0; i < EL_COUNT; i++)
+        {
+            wsprintfW( nm, L"El%dDx", i ); read_int( key, nm, &tb_cfg.el_dx[i], -2000, 2000 );
+            wsprintfW( nm, L"El%dDy", i ); read_int( key, nm, &tb_cfg.el_dy[i], -2000, 2000 );
+            wsprintfW( nm, L"El%dDw", i ); read_int( key, nm, &tb_cfg.el_dw[i], -2000, 2000 );
+            wsprintfW( nm, L"El%dDh", i ); read_int( key, nm, &tb_cfg.el_dh[i], -2000, 2000 );
+        }
+    }
+    read_bool( key, L"SpUseColor",        &tb_cfg.sp_use_color );
+    read_color( key, L"SpColor",          &tb_cfg.sp_color );
+    read_int( key, L"SpBgAlpha",          &tb_cfg.sp_bg_alpha, 5, 100 );
+    {
+        DWORD type, size = sizeof(tb_cfg.sp_bg_image) - sizeof(WCHAR);
+
+        if (!RegQueryValueExW( key, L"SpBgImage", NULL, &type, (BYTE *)tb_cfg.sp_bg_image, &size ) && type == REG_SZ)
+            tb_cfg.sp_bg_image[size / sizeof(WCHAR)] = 0;
+        else tb_cfg.sp_bg_image[0] = 0;
+    }
     read_int( key, L"SpUserSize",         &tb_cfg.sp_user_size, 24, 128 );
     read_int( key, L"SpUserShape",        &tb_cfg.sp_user_shape, 0, 2 );
     read_int( key, L"SpUserNameSize",     &tb_cfg.sp_user_name_size, 10, 28 );
@@ -3922,6 +3950,23 @@ void tb_settings_save(void)
     write_dword( key, L"SpPowerAttach",      tb_cfg.sp_power_attach );
     write_dword( key, L"SpShowUser",         tb_cfg.sp_show_user );
     write_dword( key, L"SpGlass",            tb_cfg.sp_glass );
+    write_dword( key, L"SpTransparency",     tb_cfg.sp_transparency );
+    {
+        int i;
+        WCHAR nm[24];
+
+        for (i = 0; i < EL_COUNT; i++)
+        {
+            wsprintfW( nm, L"El%dDx", i ); write_dword( key, nm, tb_cfg.el_dx[i] );
+            wsprintfW( nm, L"El%dDy", i ); write_dword( key, nm, tb_cfg.el_dy[i] );
+            wsprintfW( nm, L"El%dDw", i ); write_dword( key, nm, tb_cfg.el_dw[i] );
+            wsprintfW( nm, L"El%dDh", i ); write_dword( key, nm, tb_cfg.el_dh[i] );
+        }
+    }
+    write_dword( key, L"SpUseColor",         tb_cfg.sp_use_color );
+    write_dword( key, L"SpColor",            tb_cfg.sp_color );
+    write_dword( key, L"SpBgAlpha",          tb_cfg.sp_bg_alpha );
+    write_string( key, L"SpBgImage",         tb_cfg.sp_bg_image );
     write_dword( key, L"SpUserSize",         tb_cfg.sp_user_size );
     write_dword( key, L"SpUserShape",        tb_cfg.sp_user_shape );
     write_dword( key, L"SpUserNameSize",     tb_cfg.sp_user_name_size );
@@ -4476,6 +4521,18 @@ void tb_pin_remove( int index )
     tb_pins_save();
 }
 
+void tb_pin_move( int index, int delta )
+{
+    WCHAR tmp[MAX_PATH];
+    int to = index + delta;
+
+    if (index < 0 || index >= tb_cfg.pin_count || to < 0 || to >= tb_cfg.pin_count) return;
+    lstrcpyW( tmp, tb_cfg.pins[index] );
+    lstrcpyW( tb_cfg.pins[index], tb_cfg.pins[to] );
+    lstrcpyW( tb_cfg.pins[to], tmp );
+    tb_pins_save();
+}
+
 BOOL tb_tile_add( const WCHAR *path )
 {
     int i;
@@ -4734,7 +4791,7 @@ enum { W_HEADING, W_NOTE, W_TOGGLE, W_SLIDER, W_COMBO, W_COLOR, W_BUTTON, W_ROW,
 
 enum
 {
-    ACT_NONE, ACT_WALLPAPER, ACT_START_IMAGE, ACT_START_DEFAULT, ACT_USER_IMAGE, ACT_USER_IMAGE_CLEAR,
+    ACT_NONE, ACT_WALLPAPER, ACT_START_IMAGE, ACT_START_DEFAULT, ACT_USER_IMAGE, ACT_USER_IMAGE_CLEAR, ACT_SP_BG_IMAGE, ACT_SP_BG_CLEAR,
     ACT_SHUFFLE, ACT_PIN_ADD, ACT_PIN_REMOVE, ACT_TILE_ADD, ACT_TILE_REMOVE, ACT_LINK_ADD_BUILTIN,
     ACT_LINK_ADD_FILE, ACT_LINK_REMOVE, ACT_RESET, ACT_DESK_SIZE, ACT_DESK_RESETPOS,
     ACT_APP_LIST, ACT_APP_TILE, ACT_APP_PIN, ACT_APP_DESK, ACT_ICON_POWER, ACT_ICON_DOCS, ACT_ICON_PICS,
@@ -5009,6 +5066,13 @@ static void build_start(void)
     heading( L"User picture and name" );
     toggle( L"Show the user section in the Start panel", &tb_cfg.sp_show_user );
     toggle( L"Liquid glass on the Start panel (background only)", &tb_cfg.sp_glass );
+    heading( L"Start panel background" );
+    slider( L"Transparency", &tb_cfg.sp_transparency, 0, 90, L" %" );
+    toggle( L"Use my own background colour", &tb_cfg.sp_use_color );
+    { struct widget *cw = colorw( L"Background colour", &tb_cfg.sp_color ); depends( cw, &tb_cfg.sp_use_color, TRUE ); }
+    button( L"Choose a background picture (optional)...", ACT_SP_BG_IMAGE, GLYPH_PICTURE );
+    button( L"Remove the background picture", ACT_SP_BG_CLEAR, GLYPH_CLOSE );
+    slider( L"Picture strength", &tb_cfg.sp_bg_alpha, 5, 100, L" %" );
     button( L"Choose a picture...", ACT_USER_IMAGE, GLYPH_PICTURE );
     button( L"Remove the picture", ACT_USER_IMAGE_CLEAR, GLYPH_CLOSE );
     combo( L"Picture shape", &tb_cfg.sp_user_shape, shape_names, 3 );
@@ -5883,6 +5947,17 @@ static void do_action( const struct widget *w, int x, int y )
             lstrcpynW( tb_cfg.sp_user_image, path, MAX_PATH );
             tb_settings_apply();
         }
+        break;
+    case ACT_SP_BG_IMAGE:
+        if (ui_browse_file( win, path, ARRAY_SIZE(path), img_filter ))
+        {
+            lstrcpynW( tb_cfg.sp_bg_image, path, MAX_PATH );
+            tb_settings_apply();
+        }
+        break;
+    case ACT_SP_BG_CLEAR:
+        tb_cfg.sp_bg_image[0] = 0;
+        tb_settings_apply();
         break;
     case ACT_USER_IMAGE_CLEAR:
         tb_cfg.sp_user_image[0] = 0;

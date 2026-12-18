@@ -20,7 +20,7 @@ name: Build custom Wine explorer
 
 on:
   workflow_dispatch:
-  push:
+ # push:
     paths:
       - 'overlay/**'
       - 'setup/**'

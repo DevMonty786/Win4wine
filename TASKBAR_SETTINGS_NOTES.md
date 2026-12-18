@@ -78,3 +78,29 @@ Subkeys: `Pinned` (paths), `Tiles` (`<shape><level>|<colour hex or ->|<path>`; s
 * If Wine's display driver ignores `SPI_SETWORKAREA`, maximized windows may still overlap the bar.
 * Primary monitor only.
 * Wine cannot change the host's real clock; the clock setting changes only what is displayed.
+
+## Notifications and quick actions button (Action Center)
+
+A speech-bubble button sits between the clock and the show-desktop strip (Settings > Taskbar > "Show the notifications and
+quick actions button"; registry `ShowActionCenter`). A badge shows the number of unread notifications.
+Click it to open the flyout:
+* **Notifications / messages**: every tray balloon (Shell_NotifyIcon) is kept here (newest first, last 30). Click one to dismiss it, "Clear all" empties the list.
+* **Quick actions**: Wi-Fi, Bluetooth, Flight mode, Do not disturb, Night light, VPN. State is saved (`AcStates`).
+  **Do not disturb really works**: tray pop-ups are suppressed and only stored in the list. The others are switches that
+  are remembered but Wine has no radio/VPN/night-light to control.
+* **Sliders**: brightness (remembered only) and volume (sets the wave-out volume through winmm when Wine allows it).
+* **Footer**: battery percentage (or "Plugged in"), edit (opens Taskbar settings) and the settings gear.
+
+## Backup and restore (.eb file)
+Settings > About > Backup and restore, or right-click the desktop > "Back up all settings (.eb)..." / "Restore settings from a backup (.eb)...".
+A .eb file holds everything under `HKCU\Software\Wine\Explorer` (taskbar, Start panel, tiles, pins, links, desktop icon positions / sizes / pictures,
+custom icons, file manager), the wallpaper and colour values of `Control Panel\Desktop` and `Control Panel\Colors`, the shortcuts on the desktop and
+every picture / icon file (.png .jpg .bmp .gif .ico, up to 32 MB each) those settings point to (wallpaper, Start button image, user picture, custom icons).
+Restore first checks the whole file (nothing is changed if it is damaged), replaces `Software\Wine\Explorer`, writes the files back to their original
+paths (desktop shortcuts into the current desktop folder), then reloads the settings. Only those registry keys and picture files can ever be written.
+
+## Show open windows through a transparent bar (Settings > Personalization)
+Off by default. When on (and Transparency > 0 or Liquid glass is on) the taskbar background is built from a screen capture of what lies under the bar,
+not only the wallpaper. The capture is taken while the bar is hidden for ~0.1 s, only after the windows under the bar changed (open, move, close,
+re-order) and settled for 0.4 s, so the bar flickers once then. The Start panel is captured once when it opens (it is not on screen yet, so no flicker).
+If the display driver returns a blank capture the wallpaper is used instead. Safe mode switches this off too.

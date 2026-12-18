@@ -10,28 +10,24 @@ are still possible. The workflow below uploads the full build log, so if anythin
 
 ## 1. What is in this bundle
 
+**Explorer-only bundle:** no DLL sources are included and the workflow builds nothing except `explorer.exe` (32 + 64 bit) and `setup_explorer.exe`. Ignore every mention of comdlg32 / win32u / comctl32 / gdiplus below; setup lists those rows as "not included" and skips them.
+
 ```
 .github/workflows/build.yml        <- replaces your current workflow (same pipeline + safety checks)
 setup/setup_explorer.c + .rc       <- source of setup_explorer.exe (built by the workflow, embeds everything)
-                                      put your app.ico here too (it was not in the files you sent)
 install_custom_explorer.bat        <- older script alternative to setup_explorer.exe
-overlay/programs/explorer/
+overlay/programs/explorer/         <- ONLY the original file names, no new files:
     appbar.c            unchanged (your original)
-    desktop.c           unchanged (your original)
-    explorer.c          changed   - contains the native File Explorer window (ribbon, navigation pane, details pane)
+    desktop.c           desktop + settings (settings.c and the tabbed Settings window settingswnd.c merged in)
+    explorer.c          native File Explorer window + shared drawing/icon/dialog helpers (uiutil.c merged in)
+    systray.c           tray icons + the whole taskbar (taskbar.c merged in)
+    startmenu.c         Start panel + classic menu
     explorer.manifest   unchanged
-    explorer.rc         changed   - removed the old settings dialog, added a search-box string
-    explorer_private.h  changed   - shared declarations + the settings structure
-    resource.h          changed   - menu command IDs, string IDs
-    Makefile.in         changed   - SOURCES now lists the new files
-    systray.c           changed   - tray-icon code kept; taskbar buttons now live in taskbar.c
-    startmenu.c         changed   - opens the Start panel; classic menu kept as a fallback
-    settings.c          NEW       - settings, registry, pins/tiles lists, window-colour theme
-    uiutil.c            NEW       - DIB canvas, blur, icons, image loading, glyphs, dialogs
-    taskbar.c           NEW       - the whole taskbar (layout, drawing, mouse, auto-hide, clock...)
-    startpanel.c        NEW       - Windows 10 style Start panel
-    settingswnd.c       REWRITTEN - tabbed settings window (live preview)
+    explorer.rc, explorer_private.h, resource.h   edited
+    Makefile.in         identical to the ORIGINAL (same 5 .c files + .rc)
 ```
+
+Each merged section starts with a banner comment "Merged from <old file>". Nothing else changed in behaviour.
 
 `explorer.c` is now **changed** too: it contains the native File Explorer window (see FILE_MANAGER_NOTES.md) and
 keeps an upgraded built-in window as the fallback (see FILE_MANAGER_NOTES.md).
@@ -52,7 +48,7 @@ files are required to build explorer.exe.
 ## 3. Build it on GitHub (phone-friendly)
 
 1. In your repo, add the `setup/` folder, and replace `overlay/programs/explorer/` with the folder from this bundle (every file,
-   including the 5 new `.c` files — the workflow's first step fails early if a file listed in
+   the workflow's first step fails early if a file listed in
    `Makefile.in` is missing).
 2. Replace `.github/workflows/build.yml` with the one in this bundle.
    If you prefer to keep your own workflow, you only need its clone/overlay/configure/make steps to

@@ -15,3 +15,9 @@
 
 Saved in `HKCU\Software\Wine\Explorer\DesktopIcons`: one value per icon (lower-case title) = `x|y|size|placed|image`.
 Default size and grid: `DeskIconSize`, `DeskSnap` in `HKCU\Software\Wine\Explorer\Taskbar`.
+
+# Selecting icons (like the Windows 10 desktop)
+* **Drag a box** on empty desktop space to select every icon it touches; hold **Ctrl** or **Shift** to add to the selection.
+* **Ctrl+click** toggles one icon, **Ctrl+A** selects all, **Esc** clears, **Enter** opens the selection, **Del** deletes it (recycle bin if available), **F5** refreshes.
+* Dragging one selected icon moves the **whole selection**; right-click inside a selection keeps it (Open / Delete apply to all).
+* Icon menu: Open, Open file location, Delete, Properties. Desktop menu: Sort by (Name / Item type / Date modified), Show desktop icons, Select all.

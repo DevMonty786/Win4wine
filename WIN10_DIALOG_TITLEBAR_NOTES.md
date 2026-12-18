@@ -3,7 +3,7 @@
 ## Files (overlay)
 - `overlay/dlls/comdlg32/` - your uploaded comdlg32 sources; `itemdlg.c` and `filedlg.c` changed.
 - `overlay/dlls/win32u/` - your uploaded win32u `defwnd.c` and `sysparams.c`, changed.
-- `overlay/programs/explorer/` - `taskbar.c`, `startpanel.c`, `settings*.c`, `explorer_private.h`.
+- `overlay/programs/explorer/` - `systray.c` (taskbar), `startmenu.c`, `desktop.c` (settings), `explorer.c`, `explorer_private.h`.
 
 ## File Open / Save dialog (comdlg32)
 - `GetOpenFileName` / `GetSaveFileName` (A and W, no hook / template) now open the modern IFileDialog window.

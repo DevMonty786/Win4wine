@@ -1,7 +1,7 @@
 # How the taskbar is drawn
 
-`systray.c` now only handles the tray-icon protocol (Shell_NotifyIcon, balloons). Everything visible
-on the bar is in `taskbar.c`, painted by us into one off-screen 32-bit bitmap per repaint:
+The first half of `systray.c` handles the tray-icon protocol (Shell_NotifyIcon, balloons). Everything visible
+on the bar is now in the taskbar section of `systray.c`, painted by us into one off-screen 32-bit bitmap per repaint:
 
 1. **Cached background** (rebuilt only when size, style, colour, transparency or wallpaper change)
    * solid: the style/custom colour;

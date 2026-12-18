@@ -9,9 +9,5 @@ SOURCES = \
 	desktop.c \
 	explorer.c \
 	explorer.rc \
-	settings.c \
-	settingswnd.c \
 	startmenu.c \
-	systray.c \
-	taskbar.c \
-	uiutil.c
+	systray.c

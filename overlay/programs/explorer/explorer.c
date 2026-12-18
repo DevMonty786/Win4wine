@@ -4176,7 +4176,7 @@ static BOOL fm_transfer( BOOL move, const WCHAR *list, const WCHAR *dest_dir )
         {
             /* a folder copied into itself would never finish */
             size_t l = lstrlenW( p );
-            if (!StrNCmpIW( dest_dir, p, (int)l ) && (dest_dir[l] == '\\' || !dest_dir[l]))
+            if (!StrCmpNIW( dest_dir, p, (int)l ) && (dest_dir[l] == '\\' || !dest_dir[l]))
             { MessageBoxW( main_wnd, L"A folder cannot be copied or moved into itself.", L"File Explorer", MB_OK | MB_ICONWARNING ); ok = FALSE; continue; }
         }
         if (!xf_one( &x, p, dst, left )) ok = FALSE;

@@ -27,6 +27,7 @@
 
 #include <windows.h>
 #include <commctrl.h>
+#include <shlwapi.h>
 #include <stdarg.h>
 #include <wchar.h>
 #include <string.h>

@@ -241,6 +241,7 @@ static void desktopshellbrowserwindow_init(void);
 #define ID_DT_SHOWICONS   2441
 #define ID_DT_BACKUP      2442
 #define ID_DT_RESTORE     2443
+#define ID_DT_NEWCUSTOM   2450
 #define ID_DI_DELETE      2403
 #define ID_DI_PROPS       2404
 #define ID_DI_LOCATION    2405
@@ -1333,6 +1334,7 @@ static void show_desktop_menu( HWND hwnd, int x, int y )
     AppendMenuW( menu, MF_STRING | (desk_snap ? MF_CHECKED : 0), ID_DT_SNAP, L"Align icons to grid" );
     AppendMenuW( menu, MF_STRING, ID_DT_RESETPOS, L"Reset icon positions" );
     AppendMenuW( menu, MF_STRING, ID_DT_NEWAPP, L"New app shortcut (any program or picture)..." );
+    AppendMenuW( menu, MF_STRING, ID_DT_NEWCUSTOM, L"New custom shortcut (name, icon, file or folder)..." );
     AppendMenuW( menu, MF_STRING, ID_DT_REFRESH, L"Refresh" );
     AppendMenuW( menu, MF_SEPARATOR, 0, NULL );
     AppendMenuW( menu, MF_STRING, ID_DT_WALLPAPER, L"Change wallpaper..." );
@@ -1381,6 +1383,9 @@ static void show_desktop_menu( HWND hwnd, int x, int y )
         break;
     case ID_DT_NEWAPP:
         if (ui_fake_app_create( hwnd, CSIDL_DESKTOPDIRECTORY, NULL, 0 )) refresh_desktop_icons( hwnd, FALSE );
+        break;
+    case ID_DT_NEWCUSTOM:
+        if (ui_custom_shortcut_create( hwnd, CSIDL_DESKTOPDIRECTORY, NULL, 0 )) refresh_desktop_icons( hwnd, FALSE );
         break;
     case ID_DT_REFRESH:
         refresh_desktop_icons( hwnd, FALSE );

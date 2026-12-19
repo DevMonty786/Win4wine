@@ -260,6 +260,7 @@ extern void     ui_user_name( WCHAR *out, int len );
 extern BOOL     ui_icon_override_get( const WCHAR *key, WCHAR *src, int len );
 extern void     ui_icon_override_set( const WCHAR *key, const WCHAR *src );   /* NULL or "" resets */
 extern BOOL     ui_choose_icon( HWND owner, const WCHAR *key );
+extern BOOL     ui_custom_shortcut_create( HWND owner, int csidl, WCHAR *lnk_out, int len );
 extern const WCHAR *ui_glyph_override_key( int kind );
 /* fake apps: a shortcut made from any program/picture, created in the given CSIDL folder */
 extern BOOL     ui_fake_app_create( HWND owner, int csidl, WCHAR *lnk_out, int len );

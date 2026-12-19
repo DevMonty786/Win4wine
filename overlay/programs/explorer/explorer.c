@@ -1242,6 +1242,7 @@ enum
     IDM_THEME, IDM_ACCENT, IDM_ZEBRA, IDM_PREVIEW, IDM_LOCKVIEW, IDM_NEWTAB, IDM_BATCH,
     IDM_GS_BACKUP, IDM_GS_RESTORE, IDM_WCB_BACKUP, IDM_WCB_RESTORE, IDM_7ZIP, IDM_WINRAR,
     IDM_WEL_LOCK, IDM_WEL_UNLOCK, IDM_GAMES, IDM_WLB_WIN, IDM_RULES, IDM_FMB_BACKUP, IDM_FMB_RESTORE, IDM_FA_REGISTER, IDM_EXTRACT_TO, IDM_COMPRESS_TO, IDM_ARC_BROWSE,
+    IDM_NAV_COMPUTER, IDM_NAV_RECYCLE, IDM_NAV_RESET, IDM_ICON_FOLDER, IDM_ICON_TYPE, IDM_ICON_RESET, IDM_FA_ICONS, IDM_CUSTOM_SHORTCUT,
     IDM_FOCUS_ADDRESS, IDM_FOCUS_SEARCH, IDM_FILETAB, IDM_QA_BASE = 3200   /* + index */
 };
 
@@ -1324,8 +1325,8 @@ static int custom_kind_icon( const WCHAR *key );
 
 /* layout */
 static int cur_tab = 1;                               /* 0 File, 1 Home, 2 Share, 3 View */
-#define N_RTABS 5
-static const WCHAR *tab_names[N_RTABS] = { L"File", L"Home", L"Share", L"View", L"Games" };
+#define N_RTABS 6
+static const WCHAR *tab_names[N_RTABS] = { L"File", L"Home", L"Share", L"View", L"Games", L"Style" };
 static RECT tab_rc[N_RTABS];
 static struct rrect rr[MAX_RR];
 static int n_rr;
@@ -1358,6 +1359,17 @@ static void do_command( int id );
 static BOOL fa_open_file( HWND owner, const WCHAR *path );
 static void fa_extract_to( void );
 static BOOL fa_selected( WCHAR *out );
+static WCHAR fa_view_dir[MAX_PATH], fa_view_ext[8];      /* Games / Winlator / Rules view: only this extension is listed */
+static BOOL fa_view_keep;
+static BOOL fa_view_item_open( const WCHAR *name );
+static void fa_nav_open( int cmd );
+static void nav_icons_apply( void );
+static BOOL fa_icons = TRUE;                     /* "FileAngel icons" for files, folders and the navigation pane */
+static void fa_gs_folder( WCHAR *out );
+static void fa_nav_menu( HTREEITEM h, int x, int y );
+static BOOL fa_reg_gets( const WCHAR *sub, const WCHAR *name, WCHAR *out, DWORD cap );
+static void fa_reg_sets( const WCHAR *sub, const WCHAR *name, const WCHAR *val );
+static void fa_log( const WCHAR *kind, const WCHAR *text );
 static void fa_compress_to( void );
 static void fa_archive_browse( void );
 static void fa_sched_init( void );
@@ -2168,6 +2180,32 @@ static struct rgroup grp_games[] =
         { IDM_UNDO, L"Undo last change", I_UNDO, TRUE } }, 1 },
 };
 
+static struct rgroup grp_style[] =
+{
+    { L"Look", {
+        { IDM_THEME, L"Dark mode", I_THEME, TRUE, FALSE, TRUE },
+        { IDM_ACCENT, L"Accent colour", I_THEME, TRUE, TRUE },
+        { IDM_ZEBRA, L"Striped rows", I_VIEW_DET, FALSE, FALSE, TRUE },
+        { IDM_EXTENSIONS, L"File name extensions", I_EXT, FALSE, FALSE, TRUE } }, 4 },
+    { L"Panes", {
+        { IDM_NAVPANE, L"Navigation pane", I_NAVPANE, TRUE, FALSE, TRUE },
+        { IDM_DETAILSPANE, L"Details pane", I_DETPANE, TRUE, FALSE, TRUE },
+        { IDM_PREVIEW, L"Preview", I_DETPANE, FALSE, FALSE, TRUE },
+        { IDM_NAV_RESET, L"Reset pane order", I_REFRESH } }, 4 },
+    { L"Icons", {
+        { IDM_FA_ICONS, L"FileAngel icons", I_STAR, TRUE, FALSE, TRUE },
+        { IDM_ICON_FOLDER, L"Folder icon...", I_FOLDER },
+        { IDM_ICON_TYPE, L"Icon of this file type...", I_OPEN },
+        { IDM_ICON_RESET, L"Reset icons", I_UNDO } }, 4 },
+    { L"Shortcuts", {
+        { IDM_NEW_SHORTCUT, L"Create shortcut", I_OPEN },
+        { IDM_DESKTOP_SHORTCUT, L"Send to Desktop", I_OPEN },
+        { IDM_CUSTOM_SHORTCUT, L"Custom desktop shortcut...", I_STAR, TRUE },
+        { IDM_PIN, L"Add to Favorites", I_STAR } }, 4 },
+    { L"Window", {
+        { IDM_OPTIONS, L"Options", I_OPTIONS } }, 1 },
+};
+
 static struct rgroup *tab_groups( int tab, int *count )
 {
     switch (tab)
@@ -2177,6 +2215,7 @@ static struct rgroup *tab_groups( int tab, int *count )
     case 2: *count = ARRAY_SIZE(grp_share); return grp_share;
     case 3: *count = ARRAY_SIZE(grp_view);  return grp_view;
     case 4: *count = ARRAY_SIZE(grp_games); return grp_games;
+    case 5: *count = ARRAY_SIZE(grp_style); return grp_style;
     }
     *count = 0;
     return NULL;
@@ -2346,6 +2385,7 @@ static BOOL cmd_checked( int id )
     case IDM_HIDDEN: return show_hidden;
     case IDM_THEME: return thm.dark;
     case IDM_ZEBRA: return zebra;
+    case IDM_FA_ICONS: return fa_icons;
     case IDM_PREVIEW: return show_preview;
     case IDM_EXTENSIONS: return show_ext;
     case IDM_VIEW_XLARGE: return view_mode == FMV_XLARGE;
@@ -2788,11 +2828,27 @@ static void load_folder( const WCHAR *dir )
     h = FindFirstFileExW( pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 2 /* FIND_FIRST_EX_LARGE_FETCH */ );
     if (h == INVALID_HANDLE_VALUE) h = FindFirstFileW( pat, &fd );
     if (h == INVALID_HANDLE_VALUE) return;
+    if (fa_view_ext[0] && !lstrcmpiW( dir, fa_view_dir ))
+    {   /* the first two entries of a backup view: create a new backup, and the history */
+        static const WCHAR *const nm[2] = { L"+  New backup", L"History" };
+        int k;
+
+        for (k = 0; k < 2; k++)
+        {
+            struct item *vi = add_item();
+
+            if (!vi) break;
+            lstrcpynW( vi->name, nm[k], MAX_PATH );
+            vi->attr = FILE_ATTRIBUTE_NORMAL;
+        }
+    }
     do
     {
         struct item *it;
 
         if (!lstrcmpW( fd.cFileName, L"." ) || !lstrcmpW( fd.cFileName, L".." )) continue;
+        if (fa_view_ext[0] && !lstrcmpiW( dir, fa_view_dir ) &&
+            ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || lstrcmpiW( PathFindExtensionW( fd.cFileName ), fa_view_ext ))) continue;
         if (!show_hidden && (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) continue;
         if (!(it = add_item())) break;
         lstrcpynW( it->name, fd.cFileName, MAX_PATH );
@@ -2975,6 +3031,220 @@ static int sys_icon_index( const WCHAR *path, DWORD attr, BOOL real )
     return sfi.iIcon;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* FileAngel-style icons (drawn with GDI, anti-aliased by 4x down-sampling) */
+/* ------------------------------------------------------------------ */
+enum { FAI_COMPUTER, FAI_GAMES, FAI_RECYCLE, FAI_QUICK, FAI_RECENT, FAI_FAV, FAI_PC, FAI_WINLATOR, FAI_RULES,
+       FAI_FOLDER, FAI_FILE, FAI_IMAGE, FAI_AUDIO, FAI_VIDEO, FAI_ARCHIVE, FAI_TEXT, FAI_CODE, FAI_EXEC, FAI_COUNT };
+
+static void fa_poly( HDC dc, int c, const int *xy, int n )
+{
+    POINT pt[16];
+    int i;
+
+    for (i = 0; i < n && i < 16; i++) { pt[i].x = xy[2 * i] * c / 32; pt[i].y = xy[2 * i + 1] * c / 32; }
+    Polygon( dc, pt, n );
+}
+
+static HICON fa_make_icon( int kind, int s )
+{
+    int c = s * 4, x, y, i;
+    BITMAPINFO bi;
+    DWORD *big = NULL, *out = NULL;
+    HDC dc;
+    HBITMAP b1, b2, old, mask;
+    HBRUSH hb = NULL, nb;
+    HPEN hp = NULL, np;
+    ICONINFO ii;
+    HICON ic = NULL;
+    RECT all = { 0, 0, c, c };
+
+#define U(v) ((v) * c / 32)
+#define COL(f, l, pw) do { nb = CreateSolidBrush( f ); np = CreatePen( PS_SOLID, (pw) * c / 32 + 1, l ); SelectObject( dc, nb ); SelectObject( dc, np ); \
+                           if (hb) DeleteObject( hb ); if (hp) DeleteObject( hp ); hb = nb; hp = np; } while (0)
+#define RECTU(a, b, cc, d) Rectangle( dc, U(a), U(b), U(cc), U(d) )
+
+    memset( &bi, 0, sizeof(bi) );
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    bi.bmiHeader.biWidth = c; bi.bmiHeader.biHeight = -c;
+    dc = CreateCompatibleDC( NULL );
+    b1 = CreateDIBSection( dc, &bi, DIB_RGB_COLORS, (void **)&big, NULL, 0 );
+    bi.bmiHeader.biWidth = s; bi.bmiHeader.biHeight = -s;
+    b2 = CreateDIBSection( dc, &bi, DIB_RGB_COLORS, (void **)&out, NULL, 0 );
+    if (!b1 || !b2 || !big || !out) goto fail;
+    old = SelectObject( dc, b1 );
+    { HBRUSH kb = CreateSolidBrush( RGB(255, 0, 255) ); FillRect( dc, &all, kb ); DeleteObject( kb ); }
+
+    switch (kind)
+    {
+    case FAI_FOLDER:
+        COL( RGB(224, 160, 40), RGB(190, 125, 20), 1 ); RECTU( 2, 6, 14, 12 );
+        COL( RGB(255, 205, 80), RGB(205, 145, 30), 1 ); RECTU( 2, 10, 30, 28 );
+        COL( RGB(255, 228, 140), RGB(255, 228, 140), 1 ); RECTU( 4, 12, 28, 14 );
+        break;
+    case FAI_COMPUTER:
+        COL( RGB(40, 110, 200), RGB(25, 60, 120), 1 ); RECTU( 2, 4, 30, 22 );
+        COL( RGB(150, 205, 250), RGB(25, 60, 120), 1 ); RECTU( 5, 7, 27, 19 );
+        COL( RGB(150, 150, 160), RGB(90, 90, 100), 1 ); RECTU( 13, 22, 19, 26 ); RECTU( 8, 26, 24, 29 );
+        break;
+    case FAI_PC:
+        COL( RGB(70, 85, 115), RGB(35, 45, 70), 1 ); RECTU( 6, 5, 26, 21 );
+        COL( RGB(140, 200, 245), RGB(35, 45, 70), 1 ); RECTU( 8, 7, 24, 19 );
+        COL( RGB(170, 175, 185), RGB(90, 95, 105), 1 ); { static const int p[] = { 2,23, 30,23, 26,28, 6,28 }; fa_poly( dc, c, p, 4 ); }
+        break;
+    case FAI_GAMES:
+        COL( RGB(115, 80, 205), RGB(70, 45, 135), 1 ); RoundRect( dc, U(2), U(9), U(30), U(26), U(12), U(12) );
+        COL( RGB(255, 255, 255), RGB(255, 255, 255), 0 ); RECTU( 7, 16, 15, 18 ); RECTU( 10, 13, 12, 21 );
+        COL( RGB(255, 215, 60), RGB(255, 215, 60), 0 ); Ellipse( dc, U(19), U(13), U(24), U(18) );
+        COL( RGB(255, 95, 95), RGB(255, 95, 95), 0 ); Ellipse( dc, U(23), U(17), U(28), U(22) );
+        break;
+    case FAI_RECYCLE:
+        COL( RGB(110, 120, 135), RGB(70, 80, 95), 1 ); RECTU( 5, 6, 27, 9 ); RECTU( 12, 3, 20, 6 );
+        COL( RGB(135, 185, 215), RGB(70, 110, 140), 1 ); { static const int p[] = { 7,10, 25,10, 23,29, 9,29 }; fa_poly( dc, c, p, 4 ); }
+        COL( RGB(235, 245, 255), RGB(235, 245, 255), 1 ); RECTU( 12, 13, 13, 26 ); RECTU( 16, 13, 17, 26 ); RECTU( 20, 13, 21, 26 );
+        break;
+    case FAI_QUICK:
+        COL( RGB(255, 200, 40), RGB(215, 140, 10), 1 );
+        { static const int p[] = { 16,3, 20,12, 30,12, 22,19, 25,29, 16,24, 8,29, 10,19, 2,12, 12,12 }; fa_poly( dc, c, p, 10 ); }
+        break;
+    case FAI_RECENT:
+        COL( RGB(255, 255, 255), RGB(40, 110, 200), 3 ); Ellipse( dc, U(3), U(3), U(29), U(29) );
+        COL( RGB(40, 110, 200), RGB(40, 110, 200), 2 ); MoveToEx( dc, U(16), U(16), NULL ); LineTo( dc, U(16), U(8) ); MoveToEx( dc, U(16), U(16), NULL ); LineTo( dc, U(22), U(19) );
+        break;
+    case FAI_FAV:
+        COL( RGB(225, 60, 75), RGB(225, 60, 75), 1 ); Ellipse( dc, U(3), U(5), U(17), U(19) ); Ellipse( dc, U(15), U(5), U(29), U(19) );
+        { static const int p[] = { 4,14, 28,14, 16,29 }; fa_poly( dc, c, p, 3 ); }
+        break;
+    case FAI_WINLATOR:
+        COL( RGB(120, 225, 215), RGB(30, 110, 110), 1 ); { static const int p[] = { 16,3, 28,9, 16,15, 4,9 }; fa_poly( dc, c, p, 4 ); }
+        COL( RGB(40, 170, 165), RGB(30, 110, 110), 1 ); { static const int p[] = { 4,9, 16,15, 16,29, 4,23 }; fa_poly( dc, c, p, 4 ); }
+        COL( RGB(20, 120, 125), RGB(30, 110, 110), 1 ); { static const int p[] = { 28,9, 16,15, 16,29, 28,23 }; fa_poly( dc, c, p, 4 ); }
+        break;
+    case FAI_RULES:
+        COL( RGB(255, 255, 255), RGB(110, 115, 125), 1 ); RECTU( 5, 3, 27, 29 );
+        COL( RGB(60, 175, 95), RGB(60, 175, 95), 0 ); RECTU( 8, 7, 12, 11 ); RECTU( 8, 14, 12, 18 ); RECTU( 8, 21, 12, 25 );
+        COL( RGB(150, 155, 165), RGB(150, 155, 165), 0 ); RECTU( 14, 8, 24, 10 ); RECTU( 14, 15, 24, 17 ); RECTU( 14, 22, 24, 24 );
+        break;
+    default:                                    /* the file kinds: a page with a coloured band */
+    {
+        static const int pg[] = { 7,2, 20,2, 26,8, 26,30, 7,30 }, fold[] = { 20,2, 20,8, 26,8 };
+        COLORREF band = RGB(160, 165, 175);
+
+        switch (kind)
+        {
+        case FAI_IMAGE: band = RGB(60, 170, 90); break;
+        case FAI_AUDIO: band = RGB(150, 90, 200); break;
+        case FAI_VIDEO: band = RGB(215, 70, 70); break;
+        case FAI_ARCHIVE: band = RGB(235, 150, 40); break;
+        case FAI_TEXT: band = RGB(90, 125, 175); break;
+        case FAI_CODE: band = RGB(30, 150, 160); break;
+        case FAI_EXEC: band = RGB(50, 90, 205); break;
+        }
+        COL( RGB(255, 255, 255), RGB(120, 125, 135), 1 ); fa_poly( dc, c, pg, 5 );
+        COL( RGB(215, 220, 228), RGB(120, 125, 135), 1 ); fa_poly( dc, c, fold, 3 );
+        COL( band, band, 0 ); RECTU( 10, 17, 23, 26 );
+        if (kind == FAI_FILE) { COL( RGB(255,255,255), RGB(255,255,255), 0 ); RECTU( 10, 17, 23, 26 ); COL( band, band, 0 ); RECTU( 10, 13, 23, 15 ); RECTU( 10, 18, 23, 20 ); RECTU( 10, 23, 18, 25 ); }
+        else { COL( RGB(255, 255, 255), RGB(255, 255, 255), 0 ); RECTU( 13, 20, 20, 23 ); }
+        break;
+    }
+    }
+    SelectObject( dc, GetStockObject( NULL_BRUSH ) ); SelectObject( dc, GetStockObject( NULL_PEN ) );
+    if (hb) DeleteObject( hb );
+    if (hp) DeleteObject( hp );
+    GdiFlush();
+    for (y = 0; y < s; y++)
+        for (x = 0; x < s; x++)
+        {
+            int cnt = 0, r = 0, g = 0, b = 0, xx, yy;
+
+            for (yy = 0; yy < 4; yy++)
+                for (xx = 0; xx < 4; xx++)
+                {
+                    DWORD p = big[(y * 4 + yy) * c + x * 4 + xx] & 0xffffff;
+
+                    if (p == 0xff00ff) continue;
+                    cnt++; r += (p >> 16) & 255; g += (p >> 8) & 255; b += p & 255;
+                }
+            if (!cnt) { out[y * s + x] = 0; continue; }
+            out[y * s + x] = ((DWORD)(cnt * 255 / 16) << 24) | ((DWORD)(r / 16) << 16) | ((DWORD)(g / 16) << 8) | (DWORD)(b / 16);
+        }
+    SelectObject( dc, old );
+    mask = CreateBitmap( s, s, 1, 1, NULL );
+    ii.fIcon = TRUE; ii.xHotspot = ii.yHotspot = 0; ii.hbmMask = mask; ii.hbmColor = b2;
+    ic = CreateIconIndirect( &ii );
+    DeleteObject( mask );
+    i = 0; (void)i;
+fail:
+    if (b1) DeleteObject( b1 );
+    if (b2) DeleteObject( b2 );
+    DeleteDC( dc );
+#undef U
+#undef COL
+#undef RECTU
+    return ic;
+}
+
+/* index of a drawn icon in the (shared) small and large image lists; -1 when unavailable */
+static int fa_icon_idx( int kind )
+{
+    static int cache[FAI_COUNT];
+    static BOOL have[FAI_COUNT];
+    int w = 16, h = 16, w2 = 32, h2 = 32;
+    HICON a, b;
+
+    if (kind < 0 || kind >= FAI_COUNT || !img_small) return -1;
+    if (have[kind]) return cache[kind];
+    have[kind] = TRUE; cache[kind] = -1;
+    ImageList_GetIconSize( img_small, &w, &h );
+    if (img_large && img_large != img_small) ImageList_GetIconSize( img_large, &w2, &h2 );
+    a = fa_make_icon( kind, w );
+    if (!a) return -1;
+    if (img_large && img_large != img_small)
+    {
+        int ns = ImageList_GetImageCount( img_small ), nl = ImageList_GetImageCount( img_large );
+
+        b = fa_make_icon( kind, w2 );
+        while (ns < nl) { ImageList_AddIcon( img_small, a ); ns++; }          /* keep both lists in step */
+        while (nl < ns && b) { ImageList_AddIcon( img_large, b ); nl++; }
+        cache[kind] = ImageList_AddIcon( img_small, a );
+        if (b) { ImageList_AddIcon( img_large, b ); DestroyIcon( b ); }
+    }
+    else cache[kind] = ImageList_AddIcon( img_small, a );
+    DestroyIcon( a );
+    return cache[kind];
+}
+
+static BOOL fa_ext_in( const WCHAR *ext, const WCHAR *list )
+{
+    WCHAR key[24], e[20];
+
+    if (!ext || !ext[0] || lstrlenW( ext ) > 12) return FALSE;
+    lstrcpyW( e, ext ); CharLowerW( e );
+    wsprintfW( key, L" %s ", e );
+    return wcsstr( list, key ) != NULL;
+}
+
+static int fa_item_icon( const struct item *it )
+{
+    const WCHAR *ext;
+    int k;
+
+    if (!fa_icons) return -1;
+    if (it->attr & FILE_ATTRIBUTE_DIRECTORY) return fa_icon_idx( FAI_FOLDER );
+    ext = PathFindExtensionW( it->name );
+    if (fa_ext_in( ext, L" .png .jpg .jpeg .gif .bmp .webp .tga .tif .tiff .svg " )) k = FAI_IMAGE;
+    else if (fa_ext_in( ext, L" .mp3 .wav .flac .ogg .m4a .aac .wma .mid " )) k = FAI_AUDIO;
+    else if (fa_ext_in( ext, L" .mp4 .mkv .avi .mov .wmv .webm .flv .mpg .mpeg " )) k = FAI_VIDEO;
+    else if (fa_ext_in( ext, L" .zip .7z .rar .tar .gz .bz2 .xz .gs .wcb .wel .fmb .cab " )) k = FAI_ARCHIVE;
+    else if (fa_ext_in( ext, L" .txt .log .md .rtf .doc .docx .pdf .wr .csv .ini .cfg " )) k = FAI_TEXT;
+    else if (fa_ext_in( ext, L" .c .h .cpp .py .js .json .xml .html .htm .css .lua .sh .bat .cmd .reg .yml .yaml " )) k = FAI_CODE;
+    else if (fa_ext_in( ext, L" .msi .com .jar .apk " )) k = FAI_EXEC;
+    else k = FAI_FILE;
+    return fa_icon_idx( k );
+}
+
 static int item_icon( int idx )
 {
     struct item *it = &items[idx];
@@ -3001,6 +3271,11 @@ static int item_icon( int idx )
             kind_icon_key( it->name, (it->attr & FILE_ATTRIBUTE_DIRECTORY) != 0, ck, ARRAY_SIZE(ck) );
             ci = custom_kind_icon( ck );
             if (ci >= 0) { it->icon = ci; return it->icon; }
+            if (!real)
+            {
+                ci = fa_item_icon( it );
+                if (ci >= 0) { it->icon = ci; return it->icon; }
+            }
         }
         if (!real && (it->attr & FILE_ATTRIBUTE_DIRECTORY) && dir_kind >= 0) it->icon = dir_kind;
         else if (!real && !(it->attr & FILE_ATTRIBUTE_DIRECTORY) && lstrlenW( ext ) < 16)
@@ -3126,9 +3401,9 @@ static void do_search( void )
 /* ------------------------------------------------------------------ */
 /* navigation pane (tree)                                               */
 /* ------------------------------------------------------------------ */
-struct tnode { WCHAR path[MAX_PATH]; int kind; };      /* 0 quick access, 1 This PC, 2 folder, 3 pinned folder */
+struct tnode { WCHAR path[MAX_PATH]; int kind; int sect; };      /* 0 quick access, 1 This PC, 2 folder, 3 pinned folder */
 
-static HTREEITEM tn_quick, tn_pc, tn_recent;
+static HTREEITEM tn_quick, tn_pc, tn_recent, tn_fav;
 static BOOL tree_syncing;
 #define MAX_PINS 16
 
@@ -3265,18 +3540,24 @@ static void fill_quick_access( void )
         free( tree_node( child ) );
         SendMessageW( tree_wnd, TVM_DELETEITEM, 0, (LPARAM)child );
     }
+    while (tn_fav && (child = (HTREEITEM)SendMessageW( tree_wnd, TVM_GETNEXTITEM, TVGN_CHILD, (LPARAM)tn_fav )))
+    {
+        free( tree_node( child ) );
+        SendMessageW( tree_wnd, TVM_DELETEITEM, 0, (LPARAM)child );
+    }
     for (i = 0; i < (int)ARRAY_SIZE(defs); i++)
     {
         special_folder( defs[i].csidl, p );
-        if (p[0]) tree_add( tn_quick, defs[i].name, p, 2, sys_icon_index( p, FILE_ATTRIBUTE_DIRECTORY, FALSE ), TRUE );
+        if (p[0]) tree_add( tn_quick, defs[i].name, p, 2, fa_icons && folder_icon >= 0 ? folder_icon : sys_icon_index( p, FILE_ATTRIBUTE_DIRECTORY, FALSE ), TRUE );
     }
     for (i = 0; i < MAX_PINS; i++)
         if (pin_get( i, p ) && GetFileAttributesW( p ) != INVALID_FILE_ATTRIBUTES)
         {
             const WCHAR *nm = PathFindFileNameW( p );
-            tree_add( tn_quick, nm && nm[0] ? nm : p, p, 3, sys_icon_index( p, FILE_ATTRIBUTE_DIRECTORY, FALSE ), TRUE );
+            tree_add( tn_fav ? tn_fav : tn_quick, nm && nm[0] ? nm : p, p, 3, fa_icons && folder_icon >= 0 ? folder_icon : sys_icon_index( p, FILE_ATTRIBUTE_DIRECTORY, FALSE ), TRUE );
         }
     SendMessageW( tree_wnd, TVM_EXPAND, TVE_EXPAND, (LPARAM)tn_quick );
+    if (tn_fav) SendMessageW( tree_wnd, TVM_EXPAND, TVE_EXPAND, (LPARAM)tn_fav );
 }
 
 static void fill_pc_drives( void )
@@ -3370,7 +3651,6 @@ static void tree_sync( void )
     tree_syncing = TRUE;
     if (!cur_path[0]) { SendMessageW( tree_wnd, TVM_SELECTITEM, TVGN_CARET, (LPARAM)tn_pc ); goto done; }
 
-    SendMessageW( tree_wnd, TVM_EXPAND, TVE_EXPAND, (LPARAM)tn_pc );
     h = tn_pc;
     acc[0] = 0;
     while (*p && h)
@@ -3387,9 +3667,7 @@ static void tree_sync( void )
             if (acc[0]) { lstrcatW( acc, L"\\" ); lstrcatW( acc, comp ); } else lstrcpyW( acc, comp );
             lstrcpyW( want, acc );
             if (is_root_path( want )) lstrcatW( want, L"\\" );
-            if (!tree_populated( h )) SendMessageW( tree_wnd, TVM_EXPAND, TVE_EXPAND, (LPARAM)h );
             h = tree_find_child( h, want );
-            if (h && *e) SendMessageW( tree_wnd, TVM_EXPAND, TVE_EXPAND, (LPARAM)h );
         }
         p = *e ? e + 1 : e;
     }
@@ -3398,8 +3676,87 @@ done:
     tree_syncing = FALSE;
 }
 
+#define NAV_DEFAULT L"745681293"   /* FileAngel order: Computer, Games, Winlator, Rules, Recycle Bin, Quick access, Recent, Favorites, This PC */
+static WCHAR nav_order[16] = NAV_DEFAULT;               /* 1 Quick access, 2 Recent, 3 This PC, 4 Games, 5 Winlator, 6 Rules, 7 Computer, 8 Recycle Bin, 9 Favorites */
+
+static int CALLBACK nav_cmp( LPARAM a, LPARAM b, LPARAM unused )
+{
+    struct tnode *x = (struct tnode *)a, *y = (struct tnode *)b;
+    const WCHAR *px = wcschr( nav_order, (WCHAR)('0' + (x ? x->sect : 0)) ), *py = wcschr( nav_order, (WCHAR)('0' + (y ? y->sect : 0)) );
+
+    (void)unused;
+    return (int)((px ? px - nav_order : 99) - (py ? py - nav_order : 99));
+}
+
+static void nav_sort( void )
+{
+    TVSORTCB sc;
+
+    sc.hParent = TVI_ROOT;
+    sc.lpfnCompare = nav_cmp;
+    sc.lParam = 0;
+    SendMessageW( tree_wnd, TVM_SORTCHILDRENCB, 0, (LPARAM)&sc );
+}
+
+static void nav_move( int sect, int dir )
+{
+    WCHAR *p = wcschr( nav_order, (WCHAR)('0' + sect) ), t;
+    int len = lstrlenW( nav_order ), pos;
+
+    if (!p) return;
+    pos = (int)(p - nav_order);
+    if (pos + dir < 0 || pos + dir >= len) return;
+    t = nav_order[pos]; nav_order[pos] = nav_order[pos + dir]; nav_order[pos + dir] = t;
+    fa_reg_sets( NULL, L"NavOrder", nav_order );
+    nav_sort();
+}
+
+static void nav_icons_walk( HTREEITEM h )
+{
+    while (h)
+    {
+        struct tnode *n = tree_node( h );
+        TVITEMW ti;
+
+        if (n && (n->kind == 2 || n->kind == 3) && folder_icon >= 0)
+        {
+            memset( &ti, 0, sizeof(ti) );
+            ti.mask = TVIF_IMAGE | TVIF_SELECTEDIMAGE; ti.hItem = h; ti.iImage = ti.iSelectedImage = folder_icon;
+            SendMessageW( tree_wnd, TVM_SETITEMW, 0, (LPARAM)&ti );
+        }
+        nav_icons_walk( (HTREEITEM)SendMessageW( tree_wnd, TVM_GETNEXTITEM, TVGN_CHILD, (LPARAM)h ) );
+        h = (HTREEITEM)SendMessageW( tree_wnd, TVM_GETNEXTITEM, TVGN_NEXT, (LPARAM)h );
+    }
+}
+
+/* FileAngel icons on / off: sections and folders of the navigation pane change at once */
+static void nav_icons_apply( void )
+{
+    static const int sect_icon[10] = { 0, FAI_QUICK, FAI_RECENT, FAI_PC, FAI_GAMES, FAI_WINLATOR, FAI_RULES, FAI_COMPUTER, FAI_RECYCLE, FAI_FAV };
+    HTREEITEM h = (HTREEITEM)SendMessageW( tree_wnd, TVM_GETNEXTITEM, TVGN_ROOT, 0 );
+    int f = fa_icons ? fa_icon_idx( FAI_FOLDER ) : -1;
+
+    folder_icon = f >= 0 ? f : sys_icon_index( L"C:\\x", FILE_ATTRIBUTE_DIRECTORY, FALSE );
+    for (; h; h = (HTREEITEM)SendMessageW( tree_wnd, TVM_GETNEXTITEM, TVGN_NEXT, (LPARAM)h ))
+    {
+        struct tnode *n = tree_node( h );
+        TVITEMW ti;
+        int ic = -1;
+
+        if (n && n->sect >= 1 && n->sect <= 9 && fa_icons) ic = fa_icon_idx( sect_icon[n->sect] );
+        if (ic < 0) ic = n && n->kind == 1 ? pc_icon : star_icon;
+        memset( &ti, 0, sizeof(ti) );
+        ti.mask = TVIF_IMAGE | TVIF_SELECTEDIMAGE; ti.hItem = h; ti.iImage = ti.iSelectedImage = ic;
+        SendMessageW( tree_wnd, TVM_SETITEMW, 0, (LPARAM)&ti );
+    }
+    nav_icons_walk( (HTREEITEM)SendMessageW( tree_wnd, TVM_GETNEXTITEM, TVGN_ROOT, 0 ) );
+    InvalidateRect( tree_wnd, NULL, TRUE );
+}
+
 static void init_tree( void )
 {
+    { WCHAR o[16]; if (fa_reg_gets( NULL, L"NavOrder", o, 16 ) && lstrlenW( o ) == 9) lstrcpyW( nav_order, o ); }
+    { WCHAR o[8]; if (fa_reg_gets( NULL, L"FaIcons", o, 8 )) fa_icons = o[0] != '0'; }
     SHFILEINFOW sfi;
     LPITEMIDLIST pidl;
 
@@ -3412,25 +3769,46 @@ static void init_tree( void )
         if (SHGetFileInfoW( (LPCWSTR)pidl, 0, &sfi, sizeof(sfi), SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_SMALLICON )) pc_icon = sfi.iIcon;
         CoTaskMemFree( pidl );
     }
-    tn_quick = tree_add( NULL, L"Quick access", L"", 0, star_icon, TRUE );
-    tn_recent = tree_add( NULL, L"Recent folders", L"", 0, star_icon, TRUE );
-    tn_pc = tree_add( NULL, L"This PC", L"", 1, pc_icon, TRUE );
-    {   /* FileAngel's navigation-pane sections: each opens its window */
-        static const struct { const WCHAR *text; int id; } fa_nav[] = { { L"Games (.gs)", IDM_GAMES }, { L"Winlator backups (.wcb)", IDM_WLB_WIN }, { L"File rules (.wr)", IDM_RULES } };
+    if (fa_icons) { int f = fa_icon_idx( FAI_FOLDER ); if (f >= 0) folder_icon = f; }
+    {   /* FileAngel's navigation-pane sections, each with its own icon and name */
+        static const struct { const WCHAR *text; int id; int icon; int sect; } fa_nav[] = {
+            { L"Computer", IDM_NAV_COMPUTER, FAI_COMPUTER, 7 }, { L"Games", IDM_GAMES, FAI_GAMES, 4 },
+            { L"Winlator Backup", IDM_WLB_WIN, FAI_WINLATOR, 5 }, { L"File rules", IDM_RULES, FAI_RULES, 6 },
+            { L"Recycle Bin", IDM_NAV_RECYCLE, FAI_RECYCLE, 8 } };
         int k;
 
-        for (k = 0; k < 3; k++)
+        for (k = 0; k < (int)ARRAY_SIZE(fa_nav); k++)
         {
             WCHAR idtxt[16];
+            HTREEITEM hi;
+            int ic = fa_icons ? fa_icon_idx( fa_nav[k].icon ) : -1;
 
             wsprintfW( idtxt, L"%d", fa_nav[k].id );
-            tree_add( NULL, fa_nav[k].text, idtxt, 5, star_icon, FALSE );
+            hi = tree_add( NULL, fa_nav[k].text, idtxt, 5, ic >= 0 ? ic : star_icon, FALSE );
+            if (hi && tree_node( hi )) tree_node( hi )->sect = fa_nav[k].sect;
         }
+    }
+    {
+        int ic;
+
+        ic = fa_icons ? fa_icon_idx( FAI_QUICK ) : -1;
+        tn_quick = tree_add( NULL, L"Quick access", L"", 0, ic >= 0 ? ic : star_icon, TRUE );
+        ic = fa_icons ? fa_icon_idx( FAI_RECENT ) : -1;
+        tn_recent = tree_add( NULL, L"Recent", L"", 0, ic >= 0 ? ic : star_icon, TRUE );
+        ic = fa_icons ? fa_icon_idx( FAI_FAV ) : -1;
+        tn_fav = tree_add( NULL, L"Favorites", L"", 0, ic >= 0 ? ic : star_icon, TRUE );
+        ic = fa_icons ? fa_icon_idx( FAI_PC ) : -1;
+        tn_pc = tree_add( NULL, L"This PC", L"", 1, ic >= 0 ? ic : pc_icon, TRUE );
+        if (tn_quick && tree_node( tn_quick )) tree_node( tn_quick )->sect = 1;
+        if (tn_recent && tree_node( tn_recent )) tree_node( tn_recent )->sect = 2;
+        if (tn_pc && tree_node( tn_pc )) tree_node( tn_pc )->sect = 3;
+        if (tn_fav && tree_node( tn_fav )) tree_node( tn_fav )->sect = 9;
     }
     fill_quick_access();
     fill_recent();
     fill_pc_drives();
     SendMessageW( tree_wnd, TVM_EXPAND, TVE_EXPAND, (LPARAM)tn_pc );
+    nav_sort();
 }
 
 /* ------------------------------------------------------------------ */
@@ -4501,6 +4879,7 @@ static void open_item( int i )
 
     if (i < 0 || i >= n_order || !selected_path( i, path )) return;
     idx = order[i];
+    if (fa_view_item_open( items[idx].name )) return;
     if (items[idx].attr & FILE_ATTRIBUTE_DIRECTORY)
     {
         filter_text[0] = 0;
@@ -4708,6 +5087,7 @@ static void navigate( const WCHAR *path, BOOL record )
             hist_pos = hist_count++;
         }
     }
+    if (!fa_view_keep) fa_view_ext[0] = 0;
     free_items();
     in_search_results = FALSE;
     filter_text[0] = 0;
@@ -5562,6 +5942,64 @@ static WCHAR dnd_target[MAX_PATH];
 static void dnd_clear_hilite( void )
 {
     SendMessageW( tree_wnd, TVM_SELECTITEM, TVGN_DROPHILITE, 0 );
+}
+
+
+/* ---- real drag-out: when the pointer leaves the window the drag becomes an
+        OLE drag (CF_HDROP) so Chrome, WhatsApp, other folders... can take it ---- */
+static HRESULT WINAPI ds_qi( IDropSource *This, REFIID riid, void **obj )
+{
+    if (IsEqualIID( riid, &IID_IUnknown ) || IsEqualIID( riid, &IID_IDropSource )) { *obj = This; return S_OK; }
+    *obj = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI ds_addref( IDropSource *This ) { return 2; }
+static ULONG WINAPI ds_release( IDropSource *This ) { return 1; }
+static HRESULT WINAPI ds_query( IDropSource *This, BOOL esc, DWORD keys )
+{
+    if (esc) return DRAGDROP_S_CANCEL;
+    if (!(keys & MK_LBUTTON)) return DRAGDROP_S_DROP;
+    return S_OK;
+}
+static HRESULT WINAPI ds_feedback( IDropSource *This, DWORD effect ) { return DRAGDROP_S_USEDEFAULTCURSORS; }
+static const IDropSourceVtbl ds_vtbl = { ds_qi, ds_addref, ds_release, ds_query, ds_feedback };
+
+static void dnd_ole_start( void )
+{
+    WCHAR *list = selected_list( NULL ), *p;
+    LPITEMIDLIST parent = NULL, abs[256];
+    LPCITEMIDLIST child[256];
+    IDataObject *dobj = NULL;
+    IDropSource src;
+    DWORD eff = 0;
+    UINT n = 0, i;
+
+    dnd_active = FALSE; dnd_valid = FALSE;
+    ReleaseCapture();
+    dnd_clear_hilite();
+    if (!list) return;
+    src.lpVtbl = &ds_vtbl;
+    OleInitialize( NULL );
+    for (p = list; *p && n < 256; p += lstrlenW( p ) + 1)
+    {
+        if (FAILED( SHParseDisplayName( p, NULL, &abs[n], 0, NULL ) )) continue;
+        child[n] = ILFindLastID( abs[n] );
+        if (!parent)
+        {
+            parent = ILClone( abs[n] );
+            ILRemoveLastID( parent );
+        }
+        n++;
+    }
+    if (n && parent && SUCCEEDED( SHCreateDataObject( parent, n, child, NULL, &IID_IDataObject, (void **)&dobj ) ) && dobj)
+    {
+        DoDragDrop( dobj, &src, DROPEFFECT_COPY | DROPEFFECT_MOVE, &eff );
+        IDataObject_Release( dobj );
+    }
+    for (i = 0; i < n; i++) ILFree( abs[i] );
+    if (parent) ILFree( parent );
+    free( list );
+    reload_folder( TRUE );
 }
 
 static void dnd_update( POINT screen )
@@ -8380,6 +8818,7 @@ static void fa_game_backup( HWND owner, int idx )
         fa_games_save();
         SetCursor( LoadCursorW( NULL, (LPCWSTR)IDC_ARROW ) );
         wsprintfW( msg, L".gs saved:\n%s", out );
+        fa_log( L"games", msg );
         MessageBoxW( owner, msg, L"Game backup", MB_OK | MB_ICONINFORMATION );
     }
     else
@@ -8470,6 +8909,7 @@ static void fa_gs_restore( HWND owner, const WCHAR *file, const struct fa_gsman 
     SetCursor( LoadCursorW( NULL, (LPCWSTR)IDC_ARROW ) );
     if (bad) wsprintfW( msg, L"Restored %d save location(s), %d failed.", good, bad );
     else wsprintfW( msg, L"Restored %d save location(s). The replaced data was kept next to it (\".before-restore\"); use Undo to put it back.", good );
+    fa_log( L"games", msg );
     fa_say( msg, bad ? MB_ICONWARNING : MB_ICONINFORMATION );
     if (main_wnd) reload_folder( TRUE );
     (void)owner;
@@ -8775,7 +9215,7 @@ static void fa_wcb_backup( HWND owner )
         free( list );
         if (ok) ok = MoveFileExW( tmp, out, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED ) != 0;
         if (!ok) DeleteFileW( tmp );
-        if (ok) { wsprintfW( l, L"Backup saved:\n%s", out ); fa_say( l, MB_ICONINFORMATION ); }
+        if (ok) { wsprintfW( l, L"Backup saved:\n%s", out ); fa_log( L"winlator", l ); fa_say( l, MB_ICONINFORMATION ); }
         else fa_say( L"The container backup failed.", MB_ICONWARNING );
         if (main_wnd) reload_folder( TRUE );
     }
@@ -8852,6 +9292,7 @@ static BOOL fa_wcb_open( HWND owner, const WCHAR *file )
         SetCursor( LoadCursorW( NULL, (LPCWSTR)IDC_ARROW ) );
         if (missing) wsprintfW( msg, L"Restored %d container(s). %d container folder(s) do not exist in Z:\\home yet - create the container first, then restore again.", good, missing );
         else wsprintfW( msg, L"Restored %d container(s).", good );
+        fa_log( L"winlator", msg );
         fa_say( msg, missing ? MB_ICONWARNING : MB_ICONINFORMATION );
     }
     return TRUE;
@@ -9249,6 +9690,7 @@ static void fa_plan_exec( HWND owner, const WCHAR *title )
     free( log.s );
     if (fail) wsprintfW( msg, L"File rules: %d done, %d failed.", ok, fail );
     else wsprintfW( msg, L"File rules: %d file(s) done. \"Undo last run\" puts moved and copied files back.", ok );
+    { WCHAR lg[340]; wsprintfW( lg, L"%s: %s", title, msg ); fa_log( L"rules", lg ); }
     if (fa_silent)
     {
         WCHAR st[200];
@@ -9291,6 +9733,7 @@ static void fa_rules_undo( HWND owner )
     free( t );
     DeleteFileW( lp );
     wsprintfW( msg, L"Undone: %d, failed: %d.", ok, fail );
+    fa_log( L"rules", msg );
     fa_say( msg, fail ? MB_ICONWARNING : MB_ICONINFORMATION );
     if (main_wnd) reload_folder( TRUE );
 }
@@ -9999,6 +10442,156 @@ static void fa_archive_browse( void )
     free( fa_zv_list ); fa_zv_list = NULL; fa_zv_n = 0;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* history / logs: <backups folder>\logs\games.txt, winlator.txt, rules.txt  */
+/* ------------------------------------------------------------------ */
+static void fa_log_file( const WCHAR *kind, WCHAR *out )
+{
+    WCHAR dir[MAX_PATH], logs[MAX_PATH], fn[40];
+
+    fa_gs_folder( dir );
+    path_join( logs, dir, L"logs" );
+    SHCreateDirectoryExW( NULL, logs, NULL );
+    wsprintfW( fn, L"%s.txt", kind );
+    path_join( out, logs, fn );
+}
+
+static void fa_log( const WCHAR *kind, const WCHAR *text )
+{
+    WCHAR path[MAX_PATH], line[900], *c;
+    char u8[2800];
+    SYSTEMTIME st;
+    HANDLE h;
+    DWORD w;
+    int n;
+
+    fa_log_file( kind, path );
+    GetLocalTime( &st );
+    wsprintfW( line, L"%04d-%02d-%02d %02d:%02d:%02d   %s\r\n", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, text );
+    for (c = line; c[0] && c[1]; c++) if (*c == '\n' && c[-1] != '\r') *c = ' ';
+    for (c = line; *c; c++) if (*c == '\n' && c[1] && c[1] != 0) *c = ' ';
+    n = WideCharToMultiByte( CP_UTF8, 0, line, -1, u8, sizeof(u8), NULL, NULL );
+    if (n <= 1) return;
+    h = CreateFileW( path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
+    if (h == INVALID_HANDLE_VALUE) return;
+    WriteFile( h, u8, n - 1, &w, NULL );
+    CloseHandle( h );
+}
+
+static WCHAR fa_hist_kind[16], fa_hist_title[64];
+static WCHAR (*fa_hist_lines)[400];
+static int fa_hist_n;
+
+static void fa_hist_fill( HWND lb )
+{
+    WCHAR path[MAX_PATH], *t, *pos, *ln;
+    int i;
+
+    free( fa_hist_lines );
+    fa_hist_lines = calloc( 1000, sizeof(*fa_hist_lines) );
+    fa_hist_n = 0;
+    fa_log_file( fa_hist_kind, path );
+    t = fa_read_text( path );
+    if (t && fa_hist_lines)
+    {
+        pos = t;
+        while ((ln = fa_next_line( &pos )) && fa_hist_n < 1000) { if (*ln) lstrcpynW( fa_hist_lines[fa_hist_n++], ln, 400 ); }
+    }
+    free( t );
+    for (i = fa_hist_n - 1; i >= 0; i--) SendMessageW( lb, LB_ADDSTRING, 0, (LPARAM)fa_hist_lines[i] );   /* newest first */
+    if (!fa_hist_n) SendMessageW( lb, LB_ADDSTRING, 0, (LPARAM)L"(no history yet)" );
+}
+
+static void fa_hist_act( HWND wnd, int btn, int sel )
+{
+    WCHAR p[MAX_PATH];
+
+    (void)sel;
+    if (btn == 0) { fa_log_file( fa_hist_kind, p ); PathRemoveFileSpecW( p ); ShellExecuteW( wnd, L"open", p, NULL, NULL, SW_SHOWNORMAL ); }
+    else if (btn == 1 && fa_ask( L"Clear this history?", L"History" )) { fa_log_file( fa_hist_kind, p ); DeleteFileW( p ); }
+}
+
+static void fa_history_window( HWND owner, const WCHAR *kind, const WCHAR *title )
+{
+    struct fa_lw l;
+
+    lstrcpynW( fa_hist_kind, kind, 16 );
+    memset( &l, 0, sizeof(l) );
+    l.title = title;
+    l.note = L"Everything done from this section is logged here (newest first).";
+    l.btn[0] = L"Open logs folder"; l.btn[1] = L"Clear history"; l.nbtn = 2;
+    l.fill = fa_hist_fill; l.act = fa_hist_act;
+    fa_lw_run( owner, &l );
+    free( fa_hist_lines ); fa_hist_lines = NULL; fa_hist_n = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* navigation pane: Games / Winlator Backup / File rules open the backups  */
+/* folder in the file list (only that type), with "+ New backup" and       */
+/* "History" as the first entries                                          */
+/* ------------------------------------------------------------------ */
+static void fa_nav_open( int cmd )
+{
+    WCHAR dir[MAX_PATH];
+
+    if (cmd == IDM_NAV_COMPUTER) { navigate( L"", TRUE ); return; }
+    if (cmd == IDM_NAV_RECYCLE) { spawn_self( L"/n,/root,::{645FF040-5081-101B-9F08-00AA002F954E}" ); return; }
+
+    fa_gs_folder( dir );
+    lstrcpyW( fa_view_dir, dir );
+    { int l = lstrlenW( fa_view_dir ); while (l > 3 && fa_view_dir[l - 1] == '\\') fa_view_dir[--l] = 0; }
+    lstrcpyW( fa_view_ext, cmd == IDM_GAMES ? L".gs" : cmd == IDM_WLB_WIN ? L".wcb" : L".wr" );
+    fa_view_keep = TRUE;
+    navigate( fa_view_dir, TRUE );
+    fa_view_keep = FALSE;
+}
+
+static BOOL fa_view_item_open( const WCHAR *name )
+{
+    if (!fa_view_ext[0] || lstrcmpiW( cur_path, fa_view_dir )) return FALSE;
+    if (!lstrcmpW( name, L"+  New backup" ))
+    {
+        if (!lstrcmpW( fa_view_ext, L".gs" )) fa_games_window( main_wnd );
+        else if (!lstrcmpW( fa_view_ext, L".wcb" )) fa_wcb_backup( main_wnd );
+        else
+        {
+            struct fa_rule *r = calloc( 1, sizeof(*r) );
+
+            if (r && fa_rule_edit( main_wnd, r, TRUE )) fa_rule_save( r );
+            free( r );
+        }
+        reload_folder( TRUE );
+        return TRUE;
+    }
+    if (!lstrcmpW( name, L"History" ))
+    {
+        if (!lstrcmpW( fa_view_ext, L".gs" )) fa_history_window( main_wnd, L"games", L"Games - history" );
+        else if (!lstrcmpW( fa_view_ext, L".wcb" )) fa_history_window( main_wnd, L"winlator", L"Winlator Backup - history" );
+        else fa_history_window( main_wnd, L"rules", L"File rules - history" );
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* right-click on a navigation section: move it, open it */
+static void fa_nav_menu( HTREEITEM h, int x, int y )
+{
+    struct tnode *n = tree_node( h );
+    HMENU m = CreatePopupMenu();
+    int cmd;
+
+    if (!n || !m) return;
+    AppendMenuW( m, MF_STRING, 1, L"Move up" );
+    AppendMenuW( m, MF_STRING, 2, L"Move down" );
+    AppendMenuW( m, MF_STRING, 3, L"Reset order" );
+    cmd = TrackPopupMenu( m, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, main_wnd, NULL );
+    DestroyMenu( m );
+    if (cmd == 1) nav_move( n->sect, -1 );
+    else if (cmd == 2) nav_move( n->sect, 1 );
+    else if (cmd == 3) { lstrcpyW( nav_order, NAV_DEFAULT ); fa_reg_sets( NULL, L"NavOrder", nav_order ); nav_sort(); }
+}
+
 /* returns TRUE when the file was handled here */
 static BOOL fa_open_file( HWND owner, const WCHAR *path )
 {
@@ -10068,6 +10661,7 @@ static void fa_backup_selected_gs( void )
         if (i < FA_MAXGAMES) { lstrcpyW( g->gs, out ); fa_games[i] = *g; fa_games_save(); }
         SetCursor( LoadCursorW( NULL, (LPCWSTR)IDC_ARROW ) );
         wsprintfW( msg, L".gs saved:\n%s", out );
+        fa_log( L"games", msg );
         fa_say( msg, MB_ICONINFORMATION );
     }
     else
@@ -10649,6 +11243,41 @@ static void do_command( int id )
     case IDM_RULES: fa_rules_window( main_wnd ); break;
     case IDM_FMB_BACKUP: fa_fmb_backup( main_wnd ); break;
     case IDM_FMB_RESTORE: fa_fmb_restore( main_wnd ); break;
+    case IDM_FA_ICONS:
+        fa_icons = !fa_icons;
+        fa_reg_sets( NULL, L"FaIcons", fa_icons ? L"1" : L"0" );
+        nav_icons_apply();
+        reload_folder( TRUE );
+        break;
+    case IDM_NAV_RESET:
+        lstrcpyW( nav_order, NAV_DEFAULT ); fa_reg_sets( NULL, L"NavOrder", nav_order ); nav_sort();
+        break;
+    case IDM_ICON_FOLDER:
+        if (ui_choose_icon( main_wnd, L"@folder" )) reload_folder( TRUE );
+        break;
+    case IDM_ICON_TYPE:
+    {
+        WCHAR sp[MAX_PATH], key[40];
+
+        if (!fa_selected( sp ) || (GetFileAttributesW( sp ) & FILE_ATTRIBUTE_DIRECTORY)) { fa_say( L"Select a file first - its file type gets the new icon.", MB_ICONINFORMATION ); break; }
+        kind_icon_key( PathFindFileNameW( sp ), FALSE, key, ARRAY_SIZE(key) );
+        if (ui_choose_icon( main_wnd, key )) reload_folder( TRUE );
+        break;
+    }
+    case IDM_ICON_RESET:
+    {
+        WCHAR sp[MAX_PATH], key[40];
+
+        ui_icon_override_set( L"@folder", NULL );
+        if (fa_selected( sp ) && !(GetFileAttributesW( sp ) & FILE_ATTRIBUTE_DIRECTORY))
+        {
+            kind_icon_key( PathFindFileNameW( sp ), FALSE, key, ARRAY_SIZE(key) );
+            ui_icon_override_set( key, NULL );
+        }
+        reload_folder( TRUE );
+        break;
+    }
+    case IDM_CUSTOM_SHORTCUT: ui_custom_shortcut_create( main_wnd, CSIDL_DESKTOPDIRECTORY, NULL, 0 ); break;
     case IDM_FA_REGISTER: fa_register_types( TRUE ); break;
     case IDM_EXTRACT_TO: fa_extract_to(); break;
     case IDM_COMPRESS_TO: fa_compress_to(); break;
@@ -10977,6 +11606,7 @@ static void tree_context( HTREEITEM h, int x, int y )
     HMENU m;
     int cmd;
 
+    if (n && n->sect) { fa_nav_menu( h, x, y ); return; }
     if (!n || n->kind < 2 || n->kind == 5) return;
     m = CreatePopupMenu();
     AppendMenuW( m, MF_STRING, IDM_OPEN, L"Open" );
@@ -11196,7 +11826,7 @@ static LRESULT on_notify( NMHDR *nh )
             if (!tree_syncing && n)
             {
                 if (n->kind == 1) navigate( L"", TRUE );
-                else if (n->kind == 5) { int cmd = StrToIntW( n->path ); if (cmd) do_command( cmd ); }
+                else if (n->kind == 5) { int cmd = StrToIntW( n->path ); if (cmd) fa_nav_open( cmd ); }
                 else if (n->kind >= 2) navigate( n->path, TRUE );
             }
             return 0;
@@ -11418,6 +12048,11 @@ static LRESULT CALLBACK main_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
             POINT sp = { x, y };
 
             ClientToScreen( hwnd, &sp );
+            {
+                HWND under = WindowFromPoint( sp );
+
+                if (!under || GetAncestor( under, GA_ROOT ) != main_wnd) { dnd_ole_start(); return 0; }
+            }
             dnd_update( sp );
             SetCursor( LoadCursorW( NULL, (LPCWSTR)(dnd_valid ? IDC_HAND : IDC_NO) ) );
             return 0;
@@ -13685,6 +14320,70 @@ BOOL ui_fake_app_create( HWND owner, int csidl, WCHAR *lnk_out, int len )
         ext = wcsrchr( target, '.' );
         if (ext && wcsstr( L".png.jpg.jpeg.bmp.gif.ico", ext )) ui_icon_override_set( lnk, target );
     }
+    if (lnk_out) lstrcpynW( lnk_out, lnk, len );
+    return TRUE;
+}
+
+/* FileAngel-style launcher shortcut: own name, own icon and an optional file / folder to open.
+ * Without a target the shortcut opens this file manager. */
+static WCHAR cs_name[128], cs_target[MAX_PATH], cs_icon[MAX_PATH];
+
+BOOL ui_custom_shortcut_create( HWND owner, int csidl, WCHAR *lnk_out, int len )
+{
+    struct fa_field fl[5];
+    struct fa_form f;
+    WCHAR dir[MAX_PATH], lnk[MAX_PATH], exe[MAX_PATH], args[MAX_PATH + 16];
+    IShellLinkW *link = NULL;
+    IPersistFile *pf = NULL;
+    HRESULT init, hr;
+    BOOL ok = FALSE;
+    int i, res;
+
+    cs_name[0] = cs_target[0] = cs_icon[0] = 0;
+    memset( fl, 0, sizeof(fl) );
+    fl[0].kind = FFK_NOTE; fl[0].label = L"Name, icon and the file or folder it opens. The target is optional - empty opens the file manager.";
+    fl[1].kind = FFK_EDIT; fl[1].label = L"Name"; fl[1].buf = cs_name; fl[1].cap = 100;
+    fl[2].kind = FFK_BROWSE; fl[2].label = L"Opens this file or folder (optional, you can type a folder path)"; fl[2].buf = cs_target; fl[2].cap = MAX_PATH;
+    fl[3].kind = FFK_BROWSE; fl[3].label = L"Icon: picture, .ico or program (optional)"; fl[3].buf = cs_icon; fl[3].cap = MAX_PATH;
+    memset( &f, 0, sizeof(f) );
+    f.title = L"New shortcut"; f.f = fl; f.n = 4; f.btn[0] = L"Create"; f.btn[1] = L"Cancel"; f.nbtn = 2;
+    res = fa_form_run( owner, &f );
+    if (res != 1) return FALSE;
+    if (!cs_name[0])
+    {
+        if (cs_target[0]) ui_display_name( cs_target, cs_name, ARRAY_SIZE(cs_name) );
+        else lstrcpyW( cs_name, L"File manager" );
+    }
+    for (i = 0; cs_name[i]; i++) if (wcschr( L"\\/:*?\"<>|", cs_name[i] )) cs_name[i] = '_';
+    if (FAILED( SHGetFolderPathW( NULL, csidl, NULL, 0, dir ) )) return FALSE;
+    wsprintfW( lnk, L"%s\\%s.lnk", dir, cs_name );
+
+    init = CoInitialize( NULL );
+    hr = CoCreateInstance( &CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&link );
+    if (SUCCEEDED( hr ))
+    {
+        DWORD a = cs_target[0] ? GetFileAttributesW( cs_target ) : INVALID_FILE_ATTRIBUTES;
+
+        if (cs_target[0] && a != INVALID_FILE_ATTRIBUTES)
+            IShellLinkW_SetPath( link, cs_target );
+        else
+        {
+            GetModuleFileNameW( NULL, exe, ARRAY_SIZE(exe) );
+            IShellLinkW_SetPath( link, exe );
+            if (cs_target[0]) wsprintfW( args, L"/n,/root,\"%s\"", cs_target ); else lstrcpyW( args, L"/n" );
+            IShellLinkW_SetArguments( link, args );
+        }
+        hr = IShellLinkW_QueryInterface( link, &IID_IPersistFile, (void **)&pf );
+        if (SUCCEEDED( hr ))
+        {
+            ok = SUCCEEDED( IPersistFile_Save( pf, lnk, TRUE ) );
+            IPersistFile_Release( pf );
+        }
+        IShellLinkW_Release( link );
+    }
+    if (SUCCEEDED( init )) CoUninitialize();
+    if (!ok) return FALSE;
+    if (cs_icon[0]) ui_icon_override_set( lnk, cs_icon );
     if (lnk_out) lstrcpynW( lnk_out, lnk, len );
     return TRUE;
 }

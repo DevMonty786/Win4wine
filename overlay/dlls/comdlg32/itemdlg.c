@@ -153,7 +153,16 @@ typedef struct FileDialogImpl {
     HANDLE user_actctx;
 
     /* Windows 10 style additions (see "Windows 10 style additions" below) */
-    HWND w10_nav, w10_search, w10_results, w10_drop;
+    HWND w10_nav, w10_search, w10_results, w10_drop, w10_files, w10_suggest;
+    BOOL w10_fast, w10_setting_text, w10_allow_edit;
+    struct w10_entry *w10_ent;
+    int w10_nent;
+    WCHAR w10_dir[MAX_PATH];
+    WCHAR (*w10_hist)[MAX_PATH];
+    int w10_hn, w10_hp;
+    WCHAR **w10_sug;
+    int w10_nsug;
+    HFONT w10_font;
     BOOL w10_results_visible;
     WCHAR (*w10_nav_paths)[MAX_PATH];
     int *w10_nav_kinds;
@@ -163,6 +172,9 @@ typedef struct FileDialogImpl {
     WCHAR w10_search_text[128];
     IAutoComplete2 *w10_ac_filename, *w10_ac_search;
 } FileDialogImpl;
+
+static void w10_files_reload(FileDialogImpl *This);
+static BOOL w10_browse_shellfolder(FileDialogImpl *This, IShellFolder *psf);
 
 /**************************************************************************
  * Event wrappers.
@@ -482,6 +494,7 @@ static void set_current_filter(FileDialogImpl *This, LPCWSTR str)
         IShellView_Refresh(psv);
         IShellView_Release(psv);
     }
+    w10_files_reload(This);
 }
 
 static BOOL set_file_name(FileDialogImpl *This, LPCWSTR str)
@@ -736,9 +749,14 @@ static HRESULT on_default_action(FileDialogImpl *This)
         break;
 
     case ONOPEN_BROWSE:
-        hr = IExplorerBrowser_BrowseToObject(This->peb, (IUnknown*)psf_parent, SBSP_DEFBROWSER);
-        if(FAILED(hr))
-            ERR("Failed to browse to directory: %08lx\n", hr);
+        if(w10_browse_shellfolder(This, psf_parent))
+            hr = S_OK;
+        else
+        {
+            hr = IExplorerBrowser_BrowseToObject(This->peb, (IUnknown*)psf_parent, SBSP_DEFBROWSER);
+            if(FAILED(hr))
+                ERR("Failed to browse to directory: %08lx\n", hr);
+        }
 
         IShellFolder_Release(psf_parent);
         break;
@@ -1759,13 +1777,15 @@ static BOOL update_open_dropdown(FileDialogImpl *This)
 #define IDC_W10_SEARCH    0x7102
 #define IDC_W10_RESULTS   0x7103
 #define IDC_W10_DROP      0x7105
+#define IDC_W10_FILES     0x7106
+#define IDC_W10_SUGGEST   0x7107
 #define TIMER_W10_SEARCH  0x7104
 #define W10_REG_KEY       L"Software\\Wine\\FileDialog"
 #define W10_MAX_MRU       20
 #define W10_MAX_RESULTS   300
 #define W10_SEARCH_MS     700
 
-enum { W10_NAV_FOLDER, W10_NAV_RECENT, W10_NAV_PC };
+enum { W10_NAV_FOLDER, W10_NAV_RECENT, W10_NAV_PC, W10_NAV_PIN, W10_NAV_ADD, W10_NAV_HEAD };
 
 static const GUID W10_CLSID_AutoComplete =
     { 0x00BB2763, 0x6A77, 0x11D0, { 0xA5, 0x35, 0x00, 0xC0, 0x4F, 0xD7, 0xD0, 0x62 } };
@@ -2030,8 +2050,7 @@ static int w10_icon(const WCHAR *path, DWORD attr)
     {
         if (!(path[0] && path[1] == ':' && path[2] == '\\' && !path[3]) && folder_icon >= 0) return folder_icon;
     }
-    else if (ext && ext[0] && lstrlenW(ext) < ARRAY_SIZE(cache[0].ext) && lstrcmpiW(ext, L".exe") && lstrcmpiW(ext, L".lnk") &&
-             lstrcmpiW(ext, L".ico") && lstrcmpiW(ext, L".dll"))
+    else if (ext && ext[0] && lstrlenW(ext) < ARRAY_SIZE(cache[0].ext))
     {
         for (i = 0; i < cached; i++) if (!lstrcmpiW(cache[i].ext, ext)) return cache[i].icon;
     }
@@ -2048,15 +2067,538 @@ static int w10_icon(const WCHAR *path, DWORD attr)
     return sfi.iIcon;
 }
 
+/* ---- Quick access: the standard places plus the folders the user pinned ---- */
+#define W10_MAX_PINS 12
+#define WM_W10_HIDESUG (WM_APP + 71)
+
+static void w10_show_results(FileDialogImpl *This, BOOL show);
+static void w10_rebuild_nav(FileDialogImpl *This);
+static void w10_files_load(FileDialogImpl *This, const WCHAR *path, BOOL record);
+
+static UINT w10_pins_load(WCHAR (*out)[MAX_PATH])
+{
+    HKEY key;
+    UINT i, n = 0;
+
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, W10_REG_KEY, 0, KEY_READ, &key)) return 0;
+    for (i = 0; i < W10_MAX_PINS; i++)
+    {
+        WCHAR name[24];
+        DWORD type, size = MAX_PATH * sizeof(WCHAR);
+
+        swprintf(name, ARRAY_SIZE(name), L"Pin%u", i);
+        if (RegQueryValueExW(key, name, NULL, &type, (BYTE *)out[n], &size) || type != REG_SZ || !out[n][0]) continue;
+        out[n][MAX_PATH - 1] = 0;
+        n++;
+    }
+    RegCloseKey(key);
+    return n;
+}
+
+static void w10_pins_save(WCHAR (*list)[MAX_PATH], UINT n)
+{
+    HKEY key;
+    UINT i;
+
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, W10_REG_KEY, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL)) return;
+    for (i = 0; i < W10_MAX_PINS; i++)
+    {
+        WCHAR name[24];
+
+        swprintf(name, ARRAY_SIZE(name), L"Pin%u", i);
+        if (i < n) RegSetValueExW(key, name, 0, REG_SZ, (const BYTE *)list[i], (lstrlenW(list[i]) + 1) * sizeof(WCHAR));
+        else RegDeleteValueW(key, name);
+    }
+    RegCloseKey(key);
+}
+
+static void w10_pin_add(const WCHAR *path)
+{
+    WCHAR (*list)[MAX_PATH] = HeapAlloc(GetProcessHeap(), 0, (W10_MAX_PINS + 1) * sizeof(*list));
+    UINT n, i;
+
+    if (!list || !path[0]) { HeapFree(GetProcessHeap(), 0, list); return; }
+    n = w10_pins_load(list);
+    for (i = 0; i < n; i++) if (!lstrcmpiW(list[i], path)) { HeapFree(GetProcessHeap(), 0, list); return; }
+    if (n < W10_MAX_PINS) { lstrcpynW(list[n++], path, MAX_PATH); w10_pins_save(list, n); }
+    HeapFree(GetProcessHeap(), 0, list);
+}
+
+static void w10_pin_remove(const WCHAR *path)
+{
+    WCHAR (*list)[MAX_PATH] = HeapAlloc(GetProcessHeap(), 0, (W10_MAX_PINS + 1) * sizeof(*list));
+    UINT n, i, k = 0;
+
+    if (!list) return;
+    n = w10_pins_load(list);
+    for (i = 0; i < n; i++) if (lstrcmpiW(list[i], path)) { if (k != i) lstrcpyW(list[k], list[i]); k++; }
+    w10_pins_save(list, k);
+    HeapFree(GetProcessHeap(), 0, list);
+}
+
+/* ---- the fast folder list: FindFirstFileEx + a virtual list, no shell view ---- */
+struct w10_entry { WCHAR name[MAX_PATH]; BOOL dir; ULONGLONG size; FILETIME mtime; };
+
+static BOOL w10_fast_wanted(void)
+{
+    HKEY key;
+    DWORD v, size = sizeof(v), type;
+    BOOL on = TRUE;
+
+    if (!RegOpenKeyExW(HKEY_CURRENT_USER, W10_REG_KEY, 0, KEY_READ, &key))
+    {
+        if (!RegQueryValueExW(key, L"FastView", NULL, &type, (BYTE *)&v, &size) && type == REG_DWORD && !v) on = FALSE;
+        RegCloseKey(key);
+    }
+    return on;
+}
+
+static void w10_files_free(FileDialogImpl *This)
+{
+    if (This->w10_files) SendMessageW(This->w10_files, LVM_SETITEMCOUNT, 0, 0);
+    HeapFree(GetProcessHeap(), 0, This->w10_ent);
+    This->w10_ent = NULL;
+    This->w10_nent = 0;
+}
+
+static int w10_cmp_entries(const void *a, const void *b)
+{
+    const struct w10_entry *x = a, *y = b;
+
+    if (x->dir != y->dir) return x->dir ? -1 : 1;
+    return lstrcmpiW(x->name, y->name);
+}
+
+static BOOL w10_file_matches(FileDialogImpl *This, const WCHAR *name)
+{
+    const WCHAR *spec = NULL;
+
+    if (This->options & FOS_PICKFOLDERS) return FALSE;
+    if (This->current_filter && This->current_filter[0]) spec = This->current_filter;
+    else if (This->filterspec_count && This->filetypeindex < This->filterspec_count) spec = This->filterspecs[This->filetypeindex].pszSpec;
+    if (!spec || !spec[0]) return TRUE;
+    return PathMatchSpecW(name, spec);
+}
+
+static void w10_join(const WCHAR *dir, const WCHAR *name, WCHAR *out)
+{
+    int n = lstrlenW(dir);
+
+    lstrcpynW(out, dir, MAX_PATH);
+    if (n && out[n - 1] != '\\' && n + 1 < MAX_PATH) { out[n++] = '\\'; out[n] = 0; }
+    lstrcpynW(out + n, name, MAX_PATH - n);
+}
+
+static void w10_set_folder_item(FileDialogImpl *This, const WCHAR *path)
+{
+    IShellItem *psi = NULL;
+
+    if (path[0]) SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void **)&psi);
+    else
+    {
+        LPITEMIDLIST pidl;
+
+        if (SUCCEEDED(SHGetSpecialFolderLocation(NULL, CSIDL_DRIVES, &pidl)))
+        {
+            SHCreateItemFromIDList(pidl, &IID_IShellItem, (void **)&psi);
+            CoTaskMemFree(pidl);
+        }
+    }
+    if (!psi) return;
+    if (This->psi_folder) IShellItem_Release(This->psi_folder);
+    This->psi_folder = psi;
+    events_OnFolderChange(This);
+}
+
+static void w10_files_load(FileDialogImpl *This, const WCHAR *path, BOOL record)
+{
+    WCHAR norm[MAX_PATH];
+    WIN32_FIND_DATAW fd;
+    WCHAR pat[MAX_PATH];
+    HANDLE h;
+    int cap = 256;
+    BOOL hidden = (This->options & FOS_FORCESHOWHIDDEN) != 0;
+
+    if (!This->w10_files) return;
+    lstrcpynW(norm, path ? path : L"", MAX_PATH);
+    if (norm[0])
+    {
+        DWORD attr;
+
+        if (lstrlenW(norm) == 2 && norm[1] == ':') lstrcatW(norm, L"\\");
+        if (lstrlenW(norm) > 3) PathRemoveBackslashW(norm);
+        attr = GetFileAttributesW(norm);
+        if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) return;
+    }
+    w10_files_free(This);
+    This->w10_ent = HeapAlloc(GetProcessHeap(), 0, cap * sizeof(*This->w10_ent));
+    if (!This->w10_ent) return;
+
+    if (!norm[0])                                          /* This PC: the drives, without asking each one for its label */
+    {
+        DWORD mask = GetLogicalDrives();
+        int i;
+
+        for (i = 0; i < 26; i++)
+        {
+            struct w10_entry *e;
+
+            if (!(mask & (1u << i))) continue;
+            e = &This->w10_ent[This->w10_nent++];
+            memset(e, 0, sizeof(*e));
+            e->name[0] = 'A' + i; e->name[1] = ':'; e->name[2] = '\\'; e->dir = TRUE;
+        }
+    }
+    else
+    {
+        w10_join(norm, L"*", pat);
+        h = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 2 /* FIND_FIRST_EX_LARGE_FETCH */);
+        if (h == INVALID_HANDLE_VALUE) h = FindFirstFileW(pat, &fd);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            do
+            {
+                struct w10_entry *e;
+                BOOL dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+                if (!lstrcmpW(fd.cFileName, L".") || !lstrcmpW(fd.cFileName, L"..")) continue;
+                if (!hidden && (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) continue;
+                if (!dir && !w10_file_matches(This, fd.cFileName)) continue;
+                if (This->w10_nent == cap)
+                {
+                    struct w10_entry *tmp = HeapReAlloc(GetProcessHeap(), 0, This->w10_ent, (cap * 2) * sizeof(*tmp));
+
+                    if (!tmp) break;
+                    This->w10_ent = tmp; cap *= 2;
+                }
+                e = &This->w10_ent[This->w10_nent++];
+                lstrcpynW(e->name, fd.cFileName, MAX_PATH);
+                e->dir = dir;
+                e->size = ((ULONGLONG)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+                e->mtime = fd.ftLastWriteTime;
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+    if (This->w10_nent > 1) qsort(This->w10_ent, This->w10_nent, sizeof(*This->w10_ent), w10_cmp_entries);
+
+    if (record && (This->w10_hn == 0 || lstrcmpiW(This->w10_hist[This->w10_hp], norm)))
+    {
+        if (!This->w10_hist) This->w10_hist = HeapAlloc(GetProcessHeap(), 0, 64 * sizeof(*This->w10_hist));
+        if (This->w10_hist)
+        {
+            if (This->w10_hp < This->w10_hn - 1) This->w10_hn = This->w10_hp + 1;
+            if (This->w10_hn == 64) { memmove(This->w10_hist[0], This->w10_hist[1], 63 * sizeof(*This->w10_hist)); This->w10_hn--; }
+            lstrcpyW(This->w10_hist[This->w10_hn], norm);
+            This->w10_hp = This->w10_hn++;
+        }
+    }
+    lstrcpyW(This->w10_dir, norm);
+    w10_show_results(This, FALSE);
+    SendMessageW(This->w10_files, LVM_SETITEMSTATE, -1, (LPARAM)&(LVITEMW){ .stateMask = LVIS_SELECTED });
+    SendMessageW(This->w10_files, LVM_SETITEMCOUNT, This->w10_nent, 0);
+    if (This->w10_nent) SendMessageW(This->w10_files, LVM_ENSUREVISIBLE, 0, FALSE);
+    InvalidateRect(This->w10_files, NULL, TRUE);
+    w10_set_folder_item(This, norm);
+}
+
+static void w10_files_reload(FileDialogImpl *This)
+{
+    if (This->w10_fast && This->w10_files) w10_files_load(This, This->w10_dir, FALSE);
+}
+
+static void w10_go_back(FileDialogImpl *This)    { if (This->w10_hp > 0) { This->w10_hp--; w10_files_load(This, This->w10_hist[This->w10_hp], FALSE); } }
+static void w10_go_forward(FileDialogImpl *This) { if (This->w10_hp < This->w10_hn - 1) { This->w10_hp++; w10_files_load(This, This->w10_hist[This->w10_hp], FALSE); } }
+
+static void w10_go_up(FileDialogImpl *This)
+{
+    WCHAR p[MAX_PATH];
+
+    if (!This->w10_dir[0]) return;
+    lstrcpyW(p, This->w10_dir);
+    if (lstrlenW(p) <= 3) { w10_files_load(This, L"", TRUE); return; }      /* up from a drive root: This PC */
+    PathRemoveFileSpecW(p);
+    if (lstrlenW(p) == 2 && p[1] == ':') lstrcatW(p, L"\\");
+    w10_files_load(This, p, TRUE);
+}
+
+static void w10_dispinfo(FileDialogImpl *This, NMLVDISPINFOW *di)
+{
+    static WCHAR buf[MAX_PATH + 32];
+    struct w10_entry *e;
+    int row = di->item.iItem;
+
+    if (row < 0 || row >= This->w10_nent) return;
+    e = &This->w10_ent[row];
+    if (di->item.mask & LVIF_IMAGE)
+    {
+        WCHAR fake[16];
+
+        if (!This->w10_dir[0]) di->item.iImage = w10_icon(e->name, FILE_ATTRIBUTE_DIRECTORY);
+        else if (e->dir) di->item.iImage = w10_icon(L"folder", FILE_ATTRIBUTE_DIRECTORY);
+        else { swprintf(fake, ARRAY_SIZE(fake), L"x%s", PathFindExtensionW(e->name)); di->item.iImage = w10_icon(fake, FILE_ATTRIBUTE_NORMAL); }
+    }
+    if (di->item.mask & LVIF_TEXT)
+    {
+        buf[0] = 0;
+        switch (di->item.iSubItem)
+        {
+        case 0:
+            if (!This->w10_dir[0])
+            {
+                UINT t = GetDriveTypeW(e->name);
+
+                swprintf(buf, ARRAY_SIZE(buf), L"%s (%c:)", t == DRIVE_CDROM ? L"CD Drive" : t == DRIVE_REMOVABLE ? L"Removable Disk" :
+                         t == DRIVE_REMOTE ? L"Network Drive" : L"Local Disk", e->name[0]);
+            }
+            else lstrcpyW(buf, e->name);
+            break;
+        case 1:
+            if (This->w10_dir[0])
+            {
+                FILETIME lt;
+                SYSTEMTIME st;
+                WCHAR d[32], tm[32];
+
+                if (FileTimeToLocalFileTime(&e->mtime, &lt) && FileTimeToSystemTime(&lt, &st))
+                {
+                    GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, &st, NULL, d, ARRAY_SIZE(d));
+                    GetTimeFormatW(LOCALE_USER_DEFAULT, TIME_NOSECONDS, &st, NULL, tm, ARRAY_SIZE(tm));
+                    swprintf(buf, ARRAY_SIZE(buf), L"%s %s", d, tm);
+                }
+            }
+            break;
+        case 2:
+            if (!This->w10_dir[0]) lstrcpyW(buf, L"Drive");
+            else if (e->dir) lstrcpyW(buf, L"File folder");
+            else
+            {
+                const WCHAR *x = PathFindExtensionW(e->name);
+
+                if (x[0] && lstrlenW(x) < 12) { swprintf(buf, ARRAY_SIZE(buf), L"%s File", x + 1); CharUpperW(buf); }
+                else lstrcpyW(buf, L"File");
+            }
+            break;
+        case 3:
+            if (This->w10_dir[0] && !e->dir) swprintf(buf, ARRAY_SIZE(buf), L"%u KB", (UINT)((e->size + 1023) / 1024));
+            break;
+        }
+        di->item.pszText = buf;
+    }
+}
+
+/* what is selected in the list goes into the File name box (as the shell view used to do) */
+static void w10_files_to_edit(FileDialogImpl *This)
+{
+    HWND edit = GetDlgItem(This->dlg_hwnd, IDC_FILENAME);
+    WCHAR text[1024];
+    int i = -1, n = 0;
+
+    text[0] = 0;
+    while ((i = (int)SendMessageW(This->w10_files, LVM_GETNEXTITEM, i, LVNI_SELECTED)) >= 0)
+    {
+        struct w10_entry *e;
+
+        if (i >= This->w10_nent) break;
+        e = &This->w10_ent[i];
+        if (e->dir && !(This->options & FOS_PICKFOLDERS)) continue;
+        if (!This->w10_dir[0]) continue;
+        n++;
+        if (lstrlenW(text) + lstrlenW(e->name) + 4 >= (int)ARRAY_SIZE(text)) break;
+        if (n > 1 || (This->options & FOS_ALLOWMULTISELECT))
+        {
+            if (n > 1) lstrcatW(text, L" ");
+            lstrcatW(text, L"\"");
+            lstrcatW(text, e->name);
+            lstrcatW(text, L"\"");
+        }
+        else lstrcpyW(text, e->name);
+    }
+    if (n && edit)
+    {
+        This->w10_setting_text = TRUE;
+        SetWindowTextW(edit, text);
+        This->w10_setting_text = FALSE;
+    }
+}
+
+static void w10_files_activate(FileDialogImpl *This, int row)
+{
+    WCHAR full[MAX_PATH];
+
+    if (row < 0 || row >= This->w10_nent) return;
+    w10_join(This->w10_dir, This->w10_ent[row].name, full);
+    if (This->w10_ent[row].dir) { w10_files_load(This, full, TRUE); return; }
+    w10_files_to_edit(This);
+    PostMessageW(This->dlg_hwnd, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), (LPARAM)GetDlgItem(This->dlg_hwnd, IDOK));
+}
+
+static void w10_files_new_folder(FileDialogImpl *This)
+{
+    WCHAR name[MAX_PATH], full[MAX_PATH];
+    int i, k;
+
+    if (!This->w10_dir[0]) return;
+    for (i = 1; i < 1000; i++)
+    {
+        if (i == 1) lstrcpyW(name, L"New folder"); else swprintf(name, ARRAY_SIZE(name), L"New folder (%d)", i);
+        w10_join(This->w10_dir, name, full);
+        if (GetFileAttributesW(full) == INVALID_FILE_ATTRIBUTES) break;
+    }
+    if (!CreateDirectoryW(full, NULL)) return;
+    w10_files_reload(This);
+    for (k = 0; k < This->w10_nent; k++)
+        if (!lstrcmpiW(This->w10_ent[k].name, name))
+        {
+            SetFocus(This->w10_files);
+            SendMessageW(This->w10_files, LVM_SETITEMSTATE, k, (LPARAM)&(LVITEMW){ .stateMask = LVIS_SELECTED | LVIS_FOCUSED, .state = LVIS_SELECTED | LVIS_FOCUSED });
+            SendMessageW(This->w10_files, LVM_ENSUREVISIBLE, k, FALSE);
+            This->w10_allow_edit = TRUE;
+            SendMessageW(This->w10_files, LVM_EDITLABELW, k, 0);
+            return;
+        }
+}
+
+static BOOL w10_browse_shellfolder(FileDialogImpl *This, IShellFolder *psf)
+{
+    LPITEMIDLIST pidl = NULL;
+    WCHAR path[MAX_PATH];
+    BOOL ok = FALSE;
+
+    if (!This->w10_fast || !This->w10_files) return FALSE;
+    if (FAILED(SHGetIDListFromObject((IUnknown *)psf, &pidl)) || !pidl) return FALSE;
+    if (SHGetPathFromIDListW(pidl, path)) { w10_files_load(This, path, TRUE); ok = TRUE; }
+    CoTaskMemFree(pidl);
+    return ok;
+}
+
+/* ---- suggestions that drop down while a file name is typed ---- */
+static void w10_suggest_hide(FileDialogImpl *This)
+{
+    if (This->w10_suggest) ShowWindow(This->w10_suggest, SW_HIDE);
+}
+
+static void w10_suggest_add(FileDialogImpl *This, const WCHAR *text, const WCHAR *value, const WCHAR *label)
+{
+    int i;
+    WCHAR *copy;
+
+    if (This->w10_nsug >= 10) return;
+    for (i = 0; i < This->w10_nsug; i++) if (!lstrcmpiW(This->w10_sug[i], value)) return;
+    if (!StrStrIW(PathFindFileNameW(value), text) && !StrStrIW(value, text)) return;
+    copy = HeapAlloc(GetProcessHeap(), 0, (lstrlenW(value) + 1) * sizeof(WCHAR));
+    if (!copy) return;
+    lstrcpyW(copy, value);
+    This->w10_sug[This->w10_nsug++] = copy;
+    SendMessageW(This->w10_suggest, LB_ADDSTRING, 0, (LPARAM)label);
+}
+
+static void w10_suggest_clear(FileDialogImpl *This)
+{
+    int i;
+
+    for (i = 0; i < This->w10_nsug; i++) HeapFree(GetProcessHeap(), 0, This->w10_sug[i]);
+    This->w10_nsug = 0;
+    if (This->w10_suggest) SendMessageW(This->w10_suggest, LB_RESETCONTENT, 0, 0);
+}
+
+static void w10_suggest_update(FileDialogImpl *This)
+{
+    HWND edit = GetDlgItem(This->dlg_hwnd, IDC_FILENAME);
+    WCHAR text[MAX_PATH], label[MAX_PATH + 40];
+    WCHAR (*list)[MAX_PATH];
+    UINT n, i;
+    RECT rc;
+    int rows, rowh;
+
+    if (!This->w10_suggest || !edit || This->w10_setting_text) return;
+    GetWindowTextW(edit, text, ARRAY_SIZE(text));
+    StrTrimW(text, L" \"");
+    w10_suggest_clear(This);
+    if (lstrlenW(text) < 1) { w10_suggest_hide(This); return; }
+    if (!This->w10_sug) This->w10_sug = HeapAlloc(GetProcessHeap(), 0, 12 * sizeof(WCHAR *));
+    if (!This->w10_sug) return;
+
+    list = HeapAlloc(GetProcessHeap(), 0, W10_MAX_MRU * sizeof(*list));
+    if (list)
+    {
+        n = w10_mru_load(L"Recent", list, W10_MAX_MRU);                        /* opened / saved files first */
+        for (i = 0; i < n; i++)
+        {
+            WCHAR folder[MAX_PATH];
+
+            lstrcpyW(folder, list[i]);
+            PathRemoveFileSpecW(folder);
+            swprintf(label, ARRAY_SIZE(label), L"%s    -  %s", PathFindFileNameW(list[i]), PathFindFileNameW(folder)[0] ? PathFindFileNameW(folder) : folder);
+            w10_suggest_add(This, text, list[i], label);
+        }
+        n = w10_mru_load(L"Name", list, W10_MAX_MRU);                          /* names picked or typed before */
+        for (i = 0; i < n; i++) w10_suggest_add(This, text, list[i], list[i]);
+        HeapFree(GetProcessHeap(), 0, list);
+    }
+    for (i = 0; (int)i < This->w10_nent && This->w10_nsug < 10; i++)          /* then the files of this folder */
+        if (!This->w10_ent[i].dir) w10_suggest_add(This, text, This->w10_ent[i].name, This->w10_ent[i].name);
+
+    if (!This->w10_nsug) { w10_suggest_hide(This); return; }
+    GetWindowRect(edit, &rc);
+    rowh = (int)SendMessageW(This->w10_suggest, LB_GETITEMHEIGHT, 0, 0);
+    rows = min(This->w10_nsug, 8);
+    SetWindowPos(This->w10_suggest, HWND_TOPMOST, rc.left, rc.bottom, rc.right - rc.left, rows * rowh + 6, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SendMessageW(This->w10_suggest, LB_SETCURSEL, (WPARAM)-1, 0);
+}
+
+static void w10_suggest_accept(FileDialogImpl *This, int idx)
+{
+    HWND edit = GetDlgItem(This->dlg_hwnd, IDC_FILENAME);
+
+    if (idx < 0 || idx >= This->w10_nsug || !edit) return;
+    This->w10_setting_text = TRUE;
+    SetWindowTextW(edit, This->w10_sug[idx]);
+    This->w10_setting_text = FALSE;
+    SendMessageW(edit, EM_SETSEL, lstrlenW(This->w10_sug[idx]), lstrlenW(This->w10_sug[idx]));
+    w10_suggest_hide(This);
+    SetFocus(edit);
+}
+
+static LRESULT CALLBACK w10_edit_subproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref)
+{
+    FileDialogImpl *This = (FileDialogImpl *)ref;
+    BOOL shown = This->w10_suggest && IsWindowVisible(This->w10_suggest);
+
+    if (msg == WM_KEYDOWN)
+    {
+        if ((wp == VK_DOWN || wp == VK_UP) && This->w10_nsug)
+        {
+            int cur = (int)SendMessageW(This->w10_suggest, LB_GETCURSEL, 0, 0), n = This->w10_nsug;
+
+            if (!shown) { w10_suggest_update(This); return 0; }
+            cur = wp == VK_DOWN ? (cur + 1) % n : (cur <= 0 ? n - 1 : cur - 1);
+            SendMessageW(This->w10_suggest, LB_SETCURSEL, cur, 0);
+            return 0;
+        }
+        if (wp == VK_RETURN && shown && SendMessageW(This->w10_suggest, LB_GETCURSEL, 0, 0) >= 0)
+        {
+            w10_suggest_accept(This, (int)SendMessageW(This->w10_suggest, LB_GETCURSEL, 0, 0));
+            return 0;
+        }
+        if (wp == VK_ESCAPE && shown) { w10_suggest_hide(This); return 0; }
+    }
+    else if (msg == WM_CHAR && (wp == VK_RETURN || wp == VK_ESCAPE) && shown && SendMessageW(This->w10_suggest, LB_GETCURSEL, 0, 0) >= 0) return 0;
+    else if (msg == WM_KILLFOCUS) PostMessageW(This->dlg_hwnd, WM_W10_HIDESUG, 0, 0);
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
 static void w10_fill_nav(FileDialogImpl *This)
 {
     static const struct { int csidl; const WCHAR *name; } known[] = {
         { CSIDL_DESKTOPDIRECTORY, L"Desktop" }, { CSIDL_PERSONAL, L"Documents" },
         { CSIDL_MYPICTURES, L"Pictures" }, { CSIDL_MYMUSIC, L"Music" }, { CSIDL_MYVIDEO, L"Videos" } };
     WCHAR path[MAX_PATH];
+    WCHAR (*pins)[MAX_PATH];
     DWORD drives;
-    UINT i;
+    UINT i, np;
 
+    w10_nav_add(This, L"Quick access", L"", W10_NAV_HEAD, I_IMAGENONE);
     w10_nav_add(This, L"Recent files", L"", W10_NAV_RECENT, w10_icon(L"x.txt", FILE_ATTRIBUTE_NORMAL));
     for (i = 0; i < ARRAY_SIZE(known); i++)
         if (SUCCEEDED(SHGetFolderPathW(NULL, known[i].csidl, NULL, 0, path)) && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
@@ -2067,18 +2609,44 @@ static void w10_fill_nav(FileDialogImpl *This)
         if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
             w10_nav_add(This, L"Downloads", path, W10_NAV_FOLDER, w10_icon(path, FILE_ATTRIBUTE_DIRECTORY));
     }
-    w10_nav_add(This, L"This PC", L"", W10_NAV_PC, w10_icon(L"C:\\", FILE_ATTRIBUTE_DIRECTORY));
+    pins = HeapAlloc(GetProcessHeap(), 0, (W10_MAX_PINS + 1) * sizeof(*pins));
+    if (pins)
+    {
+        np = w10_pins_load(pins);
+        for (i = 0; i < np; i++)                                   /* folders the user added */
+        {
+            const WCHAR *nm = PathFindFileNameW(pins[i]);
+
+            if (GetFileAttributesW(pins[i]) == INVALID_FILE_ATTRIBUTES) continue;
+            w10_nav_add(This, nm && nm[0] ? nm : pins[i], pins[i], W10_NAV_PIN, w10_icon(pins[i], FILE_ATTRIBUTE_DIRECTORY));
+        }
+        HeapFree(GetProcessHeap(), 0, pins);
+    }
+    w10_nav_add(This, L"+  Add the current folder", L"", W10_NAV_ADD, I_IMAGENONE);
+    w10_nav_add(This, L"This PC", L"", W10_NAV_HEAD, I_IMAGENONE);
+    w10_nav_add(This, L"All drives", L"", W10_NAV_PC, w10_icon(L"C:\\", FILE_ATTRIBUTE_DIRECTORY));
     drives = GetLogicalDrives();
     for (i = 0; i < 26; i++)
     {
-        WCHAR root[4] = { 'A' + i, ':', '\\', 0 }, vol[64], label[96];
+        WCHAR root[4] = { 'A' + i, ':', '\\', 0 }, label[48];
+        UINT t;
 
         if (!(drives & (1u << i))) continue;
-        vol[0] = 0;
-        GetVolumeInformationW(root, vol, ARRAY_SIZE(vol), NULL, NULL, NULL, NULL, 0);
-        swprintf(label, ARRAY_SIZE(label), L"%s (%c:)", vol[0] ? vol : L"Local Disk", 'A' + i);
+        t = GetDriveTypeW(root);                                   /* never ask the drive for its label: that is slow */
+        swprintf(label, ARRAY_SIZE(label), L"%s (%c:)", t == DRIVE_CDROM ? L"CD Drive" : t == DRIVE_REMOVABLE ? L"Removable Disk" :
+                 t == DRIVE_REMOTE ? L"Network Drive" : L"Local Disk", 'A' + i);
         w10_nav_add(This, label, root, W10_NAV_FOLDER, w10_icon(root, FILE_ATTRIBUTE_DIRECTORY));
     }
+}
+
+static void w10_rebuild_nav(FileDialogImpl *This)
+{
+    if (!This->w10_nav) return;
+    SendMessageW(This->w10_nav, LVM_DELETEALLITEMS, 0, 0);
+    HeapFree(GetProcessHeap(), 0, This->w10_nav_paths);
+    HeapFree(GetProcessHeap(), 0, This->w10_nav_kinds);
+    This->w10_nav_paths = NULL; This->w10_nav_kinds = NULL; This->w10_nav_count = 0;
+    w10_fill_nav(This);
 }
 
 /* ---- results list (recent files and search results share it) ---- */
@@ -2242,16 +2810,11 @@ static void w10_search_changed(FileDialogImpl *This)
     SetTimer(This->dlg_hwnd, TIMER_W10_SEARCH, 300, NULL);        /* wait until typing pauses */
 }
 
-static void w10_nav_go(FileDialogImpl *This, int idx)
+static void w10_browse_path(FileDialogImpl *This, const WCHAR *path)
 {
-    HRESULT hr;
-
-    if (!w10_ready(This) || idx < 0 || idx >= This->w10_nav_count || !This->peb) return;
-    SetWindowTextW(This->w10_search, L"");
-    This->w10_search_text[0] = 0;
-    if (This->w10_nav_kinds[idx] == W10_NAV_RECENT) { w10_show_recent(This); return; }
-    w10_show_results(This, FALSE);
-    if (This->w10_nav_kinds[idx] == W10_NAV_PC)
+    if (This->w10_fast) { w10_files_load(This, path, TRUE); return; }
+    if (!This->peb) return;
+    if (!path[0])
     {
         LPITEMIDLIST pidl;
 
@@ -2265,8 +2828,7 @@ static void w10_nav_go(FileDialogImpl *This, int idx)
     {
         IShellItem *psi = NULL;
 
-        hr = SHCreateItemFromParsingName(This->w10_nav_paths[idx], NULL, &IID_IShellItem, (void **)&psi);
-        if (SUCCEEDED(hr))
+        if (SUCCEEDED(SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void **)&psi)))
         {
             IExplorerBrowser_BrowseToObject(This->peb, (IUnknown *)psi, SBSP_DEFBROWSER);
             IShellItem_Release(psi);
@@ -2274,7 +2836,26 @@ static void w10_nav_go(FileDialogImpl *This, int idx)
     }
 }
 
-/* open the chosen search / recent result: folders are entered, files are accepted */
+static void w10_nav_go(FileDialogImpl *This, int idx)
+{
+    int kind;
+
+    if (!w10_ready(This) || idx < 0 || idx >= This->w10_nav_count) return;
+    kind = This->w10_nav_kinds[idx];
+    if (kind == W10_NAV_HEAD) return;
+    if (kind == W10_NAV_ADD)                                       /* pin the folder that is open now */
+    {
+        if (This->w10_dir[0]) w10_pin_add(This->w10_dir);
+        w10_rebuild_nav(This);
+        return;
+    }
+    SetWindowTextW(This->w10_search, L"");
+    This->w10_search_text[0] = 0;
+    if (kind == W10_NAV_RECENT) { w10_show_recent(This); return; }
+    w10_show_results(This, FALSE);
+    w10_browse_path(This, kind == W10_NAV_PC ? L"" : This->w10_nav_paths[idx]);
+}
+
 static void w10_pick_result(FileDialogImpl *This, int idx)
 {
     HWND name_edit = GetDlgItem(This->dlg_hwnd, IDC_FILENAME);
@@ -2285,20 +2866,22 @@ static void w10_pick_result(FileDialogImpl *This, int idx)
     if (This->w10_search_text[0]) w10_mru_add(L"Search", This->w10_search_text);
     if (GetFileAttributesW(path) & FILE_ATTRIBUTE_DIRECTORY)
     {
-        IShellItem *psi = NULL;
-
         w10_show_results(This, FALSE);
         SetWindowTextW(This->w10_search, L"");
-        if (SUCCEEDED(SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void **)&psi)))
-        {
-            IExplorerBrowser_BrowseToObject(This->peb, (IUnknown *)psi, SBSP_DEFBROWSER);
-            IShellItem_Release(psi);
-        }
+        w10_browse_path(This, path);
         return;
     }
     if (name_edit) SetWindowTextW(name_edit, path);
     w10_show_results(This, FALSE);
     PostMessageW(This->dlg_hwnd, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), (LPARAM)GetDlgItem(This->dlg_hwnd, IDOK));
+}
+
+static void w10_fallback_browse(FileDialogImpl *This)
+{
+    IShellItem *psi = This->psi_setfolder ? This->psi_setfolder : This->psi_defaultfolder;
+
+    This->w10_fast = FALSE;
+    if (psi && This->peb) IExplorerBrowser_BrowseToObject(This->peb, (IUnknown *)psi, SBSP_DEFBROWSER);
 }
 
 static void w10_create(FileDialogImpl *This)
@@ -2309,27 +2892,42 @@ static void w10_create(FileDialogImpl *This)
     HIMAGELIST himl;
     SHFILEINFOW sfi;
     LVCOLUMNW col;
+    HDC hdc = GetDC(dlg);
+    int dpi = hdc ? GetDeviceCaps(hdc, LOGPIXELSY) : 96;
+    DWORD files_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS |
+                        LVS_EDITLABELS | ((This->options & FOS_ALLOWMULTISELECT) ? 0 : LVS_SINGLESEL);
 
+    if (hdc) ReleaseDC(dlg, hdc);
     memset(&sfi, 0, sizeof(sfi));
     himl = (HIMAGELIST)SHGetFileInfoW(L"C:\\", FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi),
                                       SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
+    /* a clean, modern face for the new panes (falls back to the dialog's own font) */
+    This->w10_font = CreateFontW(-MulDiv(9, dpi, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    if (This->w10_font) font = This->w10_font;
 
-    This->w10_nav = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_LIST | LVS_SINGLESEL | LVS_SHOWSELALWAYS |
+    This->w10_nav = CreateWindowExW(0, WC_LISTVIEWW, L"",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS |
                                     LVS_SHAREIMAGELISTS | LVS_NOSORTHEADER,
                                     0, 0, 100, 100, dlg, (HMENU)IDC_W10_NAV, inst, NULL);
     This->w10_search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                                        0, 0, 100, 22, dlg, (HMENU)IDC_W10_SEARCH, inst, NULL);
-    This->w10_results = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+    This->w10_files = CreateWindowExW(0, WC_LISTVIEWW, L"", files_style, 0, 0, 100, 100, dlg, (HMENU)IDC_W10_FILES, inst, NULL);
+    This->w10_results = CreateWindowExW(0, WC_LISTVIEWW, L"",
                                         WS_CHILD | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
                                         0, 0, 100, 100, dlg, (HMENU)IDC_W10_RESULTS, inst, NULL);
-    if (!This->w10_nav || !This->w10_search || !This->w10_results)
+    This->w10_suggest = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, L"LISTBOX", L"",
+                                        WS_POPUP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                                        0, 0, 100, 100, dlg, (HMENU)IDC_W10_SUGGEST, inst, NULL);
+    if (!This->w10_nav || !This->w10_search || !This->w10_results || !This->w10_files || !This->w10_suggest)
     {
         /* could not make the extra controls: keep the plain dialog, never a half-built one */
         if (This->w10_nav) DestroyWindow(This->w10_nav);
         if (This->w10_search) DestroyWindow(This->w10_search);
         if (This->w10_results) DestroyWindow(This->w10_results);
-        This->w10_nav = This->w10_search = This->w10_results = NULL;
+        if (This->w10_files) DestroyWindow(This->w10_files);
+        if (This->w10_suggest) DestroyWindow(This->w10_suggest);
+        This->w10_nav = This->w10_search = This->w10_results = This->w10_files = This->w10_suggest = NULL;
+        if (This->w10_fast) w10_fallback_browse(This);
         return;
     }
 
@@ -2338,23 +2936,65 @@ static void w10_create(FileDialogImpl *This)
         SendMessageW(This->w10_nav, WM_SETFONT, (WPARAM)font, TRUE);
         SendMessageW(This->w10_search, WM_SETFONT, (WPARAM)font, TRUE);
         SendMessageW(This->w10_results, WM_SETFONT, (WPARAM)font, TRUE);
+        SendMessageW(This->w10_files, WM_SETFONT, (WPARAM)font, TRUE);
+        SendMessageW(This->w10_suggest, WM_SETFONT, (WPARAM)font, TRUE);
     }
     This->w10_drop = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                      0, 0, 20, 22, dlg, (HMENU)IDC_W10_DROP, inst, NULL);
     SendMessageW(This->w10_search, 0x1501 /* EM_SETCUEBANNER */, FALSE, (LPARAM)L"Search");
     SendMessageW(This->w10_nav, LVM_SETIMAGELIST, LVSIL_SMALL, (LPARAM)himl);
     SendMessageW(This->w10_results, LVM_SETIMAGELIST, LVSIL_SMALL, (LPARAM)himl);
+    SendMessageW(This->w10_files, LVM_SETIMAGELIST, LVSIL_SMALL, (LPARAM)himl);
     SendMessageW(This->w10_results, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    SendMessageW(This->w10_files, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+    SendMessageW(This->w10_nav, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    SendMessageW(This->w10_nav, LVM_SETBKCOLOR, 0, RGB(247,248,250));            /* a lighter left pane, like Windows 10 */
+    SendMessageW(This->w10_nav, LVM_SETTEXTBKCOLOR, 0, RGB(247,248,250));
 
     memset(&col, 0, sizeof(col));
     col.mask = LVCF_TEXT | LVCF_WIDTH;
+    col.pszText = (WCHAR *)L"";              col.cx = MulDiv(190, dpi, 96); SendMessageW(This->w10_nav, LVM_INSERTCOLUMNW, 0, (LPARAM)&col);
     col.pszText = (WCHAR *)L"Name";          col.cx = 200; SendMessageW(This->w10_results, LVM_INSERTCOLUMNW, 0, (LPARAM)&col);
     col.pszText = (WCHAR *)L"Folder";        col.cx = 250; SendMessageW(This->w10_results, LVM_INSERTCOLUMNW, 1, (LPARAM)&col);
     col.pszText = (WCHAR *)L"Date modified"; col.cx = 130; SendMessageW(This->w10_results, LVM_INSERTCOLUMNW, 2, (LPARAM)&col);
+    col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+    col.fmt = LVCFMT_LEFT;
+    col.pszText = (WCHAR *)L"Name";          col.cx = MulDiv(280, dpi, 96); SendMessageW(This->w10_files, LVM_INSERTCOLUMNW, 0, (LPARAM)&col);
+    col.pszText = (WCHAR *)L"Date modified"; col.cx = MulDiv(140, dpi, 96); SendMessageW(This->w10_files, LVM_INSERTCOLUMNW, 1, (LPARAM)&col);
+    col.pszText = (WCHAR *)L"Type";          col.cx = MulDiv(110, dpi, 96); SendMessageW(This->w10_files, LVM_INSERTCOLUMNW, 2, (LPARAM)&col);
+    col.fmt = LVCFMT_RIGHT;
+    col.pszText = (WCHAR *)L"Size";          col.cx = MulDiv(80, dpi, 96);  SendMessageW(This->w10_files, LVM_INSERTCOLUMNW, 3, (LPARAM)&col);
 
     w10_fill_nav(This);
-    w10_attach_autocomplete(This, GetDlgItem(dlg, IDC_FILENAME), 0);     /* recent files while typing a name */
     w10_attach_autocomplete(This, This->w10_search, 1);                  /* earlier searches while typing */
+    SetWindowSubclass(GetDlgItem(dlg, IDC_FILENAME), w10_edit_subproc, 7, (DWORD_PTR)This);   /* suggestions while typing a name */
+
+    /* a bigger window by default, centred: more room for the list */
+    {
+        RECT wr, pr;
+        int w = MulDiv(860, dpi, 96), h = MulDiv(560, dpi, 96), x, y;
+        HWND owner = GetWindow(dlg, GW_OWNER);
+
+        GetWindowRect(dlg, &wr);
+        if (wr.right - wr.left < w || wr.bottom - wr.top < h)
+        {
+            if (owner && GetWindowRect(owner, &pr)) { x = (pr.left + pr.right - w) / 2; y = (pr.top + pr.bottom - h) / 2; }
+            else { x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2; y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2; }
+            SetWindowPos(dlg, NULL, max(0, x), max(0, y), w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    if (This->w10_fast)                                                  /* show the first folder */
+    {
+        IShellItem *psi = This->psi_setfolder ? This->psi_setfolder : This->psi_defaultfolder;
+        LPWSTR name = NULL;
+        WCHAR start[MAX_PATH];
+
+        start[0] = 0;
+        if (psi && SUCCEEDED(IShellItem_GetDisplayName(psi, SIGDN_FILESYSPATH, &name)) && name) { lstrcpynW(start, name, MAX_PATH); CoTaskMemFree(name); }
+        if (!start[0]) SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, 0, start);
+        w10_files_load(This, start, TRUE);
+    }
 }
 
 /* ---- drop-down of recently opened / saved / selected file names, next to the File name box ---- */
@@ -2469,12 +3109,116 @@ static void w10_layout(FileDialogImpl *This, const RECT *toolbar_rc, RECT *eb, c
 static LRESULT w10_on_notify(FileDialogImpl *This, NMHDR *nm)
 {
     if (!nm || !w10_ready(This)) return FALSE;
-    if (nm->idFrom == IDC_W10_NAV && nm->code == LVN_ITEMCHANGED)
-    {
-        NMLISTVIEW *lv = (NMLISTVIEW *)nm;
 
-        if ((lv->uChanged & LVIF_STATE) && (lv->uNewState & LVIS_SELECTED) && !(lv->uOldState & LVIS_SELECTED))
-            w10_nav_go(This, lv->iItem);
+    if (nm->idFrom == IDC_W10_NAV)
+    {
+        if (nm->code == LVN_ITEMCHANGED)
+        {
+            NMLISTVIEW *lv = (NMLISTVIEW *)nm;
+
+            if ((lv->uChanged & LVIF_STATE) && (lv->uNewState & LVIS_SELECTED) && !(lv->uOldState & LVIS_SELECTED) &&
+                lv->iItem >= 0 && lv->iItem < This->w10_nav_count)
+            {
+                int kind = This->w10_nav_kinds[lv->iItem];
+
+                if (kind == W10_NAV_HEAD)
+                    SendMessageW(This->w10_nav, LVM_SETITEMSTATE, lv->iItem, (LPARAM)&(LVITEMW){ .stateMask = LVIS_SELECTED });
+                else if (kind != W10_NAV_ADD) w10_nav_go(This, lv->iItem);
+            }
+        }
+        else if (nm->code == NM_CLICK)                                      /* "Add the current folder" works on every click */
+        {
+            NMITEMACTIVATE *ia = (NMITEMACTIVATE *)nm;
+
+            if (ia->iItem >= 0 && ia->iItem < This->w10_nav_count && This->w10_nav_kinds[ia->iItem] == W10_NAV_ADD)
+                w10_nav_go(This, ia->iItem);
+        }
+        else if (nm->code == NM_RCLICK)                                     /* remove a folder the user pinned */
+        {
+            NMITEMACTIVATE *ia = (NMITEMACTIVATE *)nm;
+
+            if (ia->iItem >= 0 && ia->iItem < This->w10_nav_count && This->w10_nav_kinds[ia->iItem] == W10_NAV_PIN)
+            {
+                HMENU menu = CreatePopupMenu();
+                POINT pt;
+                int cmd;
+
+                AppendMenuW(menu, MF_STRING, 1, L"Remove from Quick access");
+                GetCursorPos(&pt);
+                cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, This->dlg_hwnd, NULL);
+                DestroyMenu(menu);
+                if (cmd == 1) { w10_pin_remove(This->w10_nav_paths[ia->iItem]); w10_rebuild_nav(This); }
+            }
+        }
+        else if (nm->code == NM_CUSTOMDRAW)
+        {
+            NMLVCUSTOMDRAW *cd = (NMLVCUSTOMDRAW *)nm;
+
+            if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+            if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && (int)cd->nmcd.dwItemSpec < This->w10_nav_count &&
+                This->w10_nav_kinds[cd->nmcd.dwItemSpec] == W10_NAV_HEAD)
+            {
+                cd->clrText = RGB(105,110,125);
+                return CDRF_NEWFONT;
+            }
+            if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && (int)cd->nmcd.dwItemSpec < This->w10_nav_count &&
+                This->w10_nav_kinds[cd->nmcd.dwItemSpec] == W10_NAV_ADD)
+            {
+                cd->clrText = RGB(0,102,204);
+                return CDRF_NEWFONT;
+            }
+            return CDRF_DODEFAULT;
+        }
+    }
+    else if (nm->idFrom == IDC_W10_FILES)
+    {
+        switch (nm->code)
+        {
+        case LVN_GETDISPINFOW: w10_dispinfo(This, (NMLVDISPINFOW *)nm); break;
+        case LVN_ITEMCHANGED:
+        {
+            NMLISTVIEW *lv = (NMLISTVIEW *)nm;
+
+            if ((lv->uChanged & LVIF_STATE) && (lv->uNewState & LVIS_SELECTED)) w10_files_to_edit(This);
+            break;
+        }
+        case LVN_ITEMACTIVATE: w10_files_activate(This, ((NMITEMACTIVATE *)nm)->iItem); break;
+        case LVN_BEGINLABELEDITW:
+            return This->w10_allow_edit ? FALSE : TRUE;
+        case LVN_ENDLABELEDITW:
+        {
+            NMLVDISPINFOW *di = (NMLVDISPINFOW *)nm;
+            int row = di->item.iItem;
+
+            This->w10_allow_edit = FALSE;
+            if (di->item.pszText && di->item.pszText[0] && row >= 0 && row < This->w10_nent &&
+                !wcspbrk(di->item.pszText, L"\\/:*?\"<>|"))
+            {
+                WCHAR from[MAX_PATH], to[MAX_PATH], newname[MAX_PATH];
+
+                lstrcpynW(newname, di->item.pszText, MAX_PATH);
+                w10_join(This->w10_dir, This->w10_ent[row].name, from);
+                w10_join(This->w10_dir, newname, to);
+                if (MoveFileW(from, to))
+                {
+                    int k;
+
+                    w10_files_reload(This);
+                    for (k = 0; k < This->w10_nent; k++)
+                        if (!lstrcmpiW(This->w10_ent[k].name, newname))
+                            SendMessageW(This->w10_files, LVM_SETITEMSTATE, k, (LPARAM)&(LVITEMW){ .stateMask = LVIS_SELECTED | LVIS_FOCUSED, .state = LVIS_SELECTED | LVIS_FOCUSED });
+                }
+            }
+            break;
+        }
+        case LVN_KEYDOWN:
+            switch (((NMLVKEYDOWN *)nm)->wVKey)
+            {
+            case VK_BACK: w10_go_up(This); break;
+            case VK_F5: w10_files_reload(This); break;
+            }
+            break;
+        }
     }
     else if (nm->idFrom == IDC_W10_RESULTS && (nm->code == LVN_ITEMACTIVATE || nm->code == NM_DBLCLK))
     {
@@ -2557,6 +3301,13 @@ static void w10_destroy(FileDialogImpl *This)
     HeapFree(GetProcessHeap(), 0, This->w10_nav_kinds);
     This->w10_result_paths = NULL; This->w10_nav_paths = NULL; This->w10_nav_kinds = NULL;
     This->w10_result_count = 0; This->w10_nav_count = 0;
+    w10_suggest_clear(This);
+    HeapFree(GetProcessHeap(), 0, This->w10_sug);
+    HeapFree(GetProcessHeap(), 0, This->w10_ent);
+    HeapFree(GetProcessHeap(), 0, This->w10_hist);
+    This->w10_sug = NULL; This->w10_ent = NULL; This->w10_hist = NULL; This->w10_nent = 0; This->w10_hn = This->w10_hp = 0;
+    if (This->w10_suggest) { DestroyWindow(This->w10_suggest); This->w10_suggest = NULL; }
+    if (This->w10_font) { DeleteObject(This->w10_font); This->w10_font = NULL; }
 }
 
 static void update_layout(FileDialogImpl *This)
@@ -2719,10 +3470,14 @@ static void update_layout(FileDialogImpl *This)
      */
 
     /* FIXME: The Save Dialog uses a slightly different layout. */
-    hdwp = BeginDeferWindowPos(12);
+    hdwp = BeginDeferWindowPos(13);
 
     if(hdwp && This->peb)
-        IExplorerBrowser_SetRect(This->peb, &hdwp, ebrowser_rc);
+        {
+            RECT none = { 0, 0, 0, 0 };
+
+            IExplorerBrowser_SetRect(This->peb, &hdwp, This->w10_fast ? none : ebrowser_rc);
+        }
 
     if(hdwp && This->w10_nav)
         DeferWindowPos(hdwp, This->w10_nav, NULL, nav_rc.left, nav_rc.top, nav_rc.right - nav_rc.left,
@@ -2730,6 +3485,9 @@ static void update_layout(FileDialogImpl *This)
     if(hdwp && This->w10_search)
         DeferWindowPos(hdwp, This->w10_search, NULL, search_rc.left, search_rc.top, search_rc.right - search_rc.left,
                        search_rc.bottom - search_rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    if(hdwp && This->w10_files)
+        DeferWindowPos(hdwp, This->w10_files, NULL, ebrowser_rc.left, ebrowser_rc.top, ebrowser_rc.right - ebrowser_rc.left,
+                       ebrowser_rc.bottom - ebrowser_rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
     if(hdwp && This->w10_results)
         DeferWindowPos(hdwp, This->w10_results, NULL, ebrowser_rc.left, ebrowser_rc.top, ebrowser_rc.right - ebrowser_rc.left,
                        ebrowser_rc.bottom - ebrowser_rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -2792,6 +3550,7 @@ static HRESULT init_explorerbrowser(FileDialogImpl *This)
 
     /* Create ExplorerBrowser instance */
     OleInitialize(NULL);
+    This->w10_fast = w10_fast_wanted();
 
     hr = CoCreateInstance(&CLSID_ExplorerBrowser, NULL, CLSCTX_INPROC_SERVER,
                           &IID_IExplorerBrowser, (void**)&This->peb);
@@ -2833,7 +3592,8 @@ static HRESULT init_explorerbrowser(FileDialogImpl *This)
 
     /* Browse somewhere */
     psi_folder = This->psi_setfolder ? This->psi_setfolder : This->psi_defaultfolder;
-    IExplorerBrowser_BrowseToObject(This->peb, (IUnknown*)psi_folder, SBSP_DEFBROWSER);
+    if(!This->w10_fast)                  /* otherwise the fast list shows the folder (no slow shell view) */
+        IExplorerBrowser_BrowseToObject(This->peb, (IUnknown*)psi_folder, SBSP_DEFBROWSER);
 
     return S_OK;
 }
@@ -3123,6 +3883,7 @@ static LRESULT on_command_opendropdown(FileDialogImpl *This, WPARAM wparam, LPAR
 static LRESULT on_browse_back(FileDialogImpl *This)
 {
     TRACE("%p\n", This);
+    if(This->w10_fast) { w10_go_back(This); return FALSE; }
     IExplorerBrowser_BrowseToIDList(This->peb, NULL, SBSP_NAVIGATEBACK);
     return FALSE;
 }
@@ -3130,6 +3891,7 @@ static LRESULT on_browse_back(FileDialogImpl *This)
 static LRESULT on_browse_forward(FileDialogImpl *This)
 {
     TRACE("%p\n", This);
+    if(This->w10_fast) { w10_go_forward(This); return FALSE; }
     IExplorerBrowser_BrowseToIDList(This->peb, NULL, SBSP_NAVIGATEFORWARD);
     return FALSE;
 }
@@ -3186,6 +3948,7 @@ static LRESULT on_command_filetype(FileDialogImpl *This, WPARAM wparam, LPARAM l
 static LRESULT on_browse_up(FileDialogImpl *This)
 {
     TRACE("%p\n", This);
+    if(This->w10_fast) { w10_go_up(This); return FALSE; }
     IExplorerBrowser_BrowseToIDList(This->peb, NULL, SBSP_PARENT);
     return FALSE;
 }
@@ -3197,6 +3960,7 @@ static LRESULT on_new_folder(FileDialogImpl *This)
 
     TRACE("%p\n", This);
 
+    if(This->w10_fast) { w10_files_new_folder(This); return FALSE; }
     IExplorerBrowser_GetCurrentView(This->peb, &IID_IShellView, (void**)&psv);
     if(SUCCEEDED(IShellView_GetItemObject(psv, SVGIO_BACKGROUND, &IID_IContextMenu, (LPVOID*)&pcm)))
     {
@@ -3216,6 +3980,13 @@ static LRESULT on_new_folder(FileDialogImpl *This)
 
 static LRESULT on_wm_command(FileDialogImpl *This, WPARAM wparam, LPARAM lparam)
 {
+    if(LOWORD(wparam) == IDC_FILENAME && HIWORD(wparam) == EN_CHANGE)
+        w10_suggest_update(This);                       /* recently opened files that match what is typed */
+    if(LOWORD(wparam) == IDC_W10_SUGGEST && HIWORD(wparam) == LBN_SELCHANGE)
+    {
+        w10_suggest_accept(This, (int)SendMessageW(This->w10_suggest, LB_GETCURSEL, 0, 0));
+        return FALSE;
+    }
     if(LOWORD(wparam) == IDC_W10_SEARCH && HIWORD(wparam) == EN_CHANGE)
     {
         w10_search_changed(This);
@@ -3257,7 +4028,20 @@ static INT_PTR CALLBACK itemdlg_dlgproc(HWND hwnd, UINT umessage, WPARAM wparam,
             return TRUE;
         }
         break;
-    case WM_NOTIFY:           return w10_on_notify(This, (NMHDR*)lparam);
+    case WM_NOTIFY:
+    {
+        LRESULT r = w10_on_notify(This, (NMHDR*)lparam);
+
+        if(r)
+        {
+            SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, r);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    case WM_W10_HIDESUG:
+        if(GetFocus() != GetDlgItem(hwnd, IDC_FILENAME)) w10_suggest_hide(This);
+        return TRUE;
     case WM_TIMER:
         if(wparam == TIMER_W10_SEARCH)
         {

@@ -1357,6 +1357,7 @@ static WCHAR status_text[160];
 static void do_command( int id );
 static BOOL fa_open_file( HWND owner, const WCHAR *path );
 static void fa_extract_to( void );
+static BOOL fa_selected( WCHAR *out );
 static void fa_compress_to( void );
 static void fa_archive_browse( void );
 static void fa_sched_init( void );

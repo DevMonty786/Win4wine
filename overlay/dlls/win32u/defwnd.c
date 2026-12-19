@@ -1147,6 +1147,15 @@ static HICON get_nc_icon_for_window( HWND hwnd )
 }
 
 /* Draws the bar part (ie the big rectangle) of the caption */
+extern BOOL win10_titlebar_enabled(void);
+
+/* Windows 10 title bar: white (also when the window is not active), black / grey title text */
+static void w10_caption_colors( BOOL active, COLORREF *bg, COLORREF *fg )
+{
+    *bg = RGB(255,255,255);
+    *fg = active ? RGB(0,0,0) : RGB(153,153,153);
+}
+
 static void draw_caption_bar( HDC hdc, const RECT *rect, DWORD style, BOOL active, BOOL gradient )
 {
     if (gradient)
@@ -1192,8 +1201,21 @@ static void draw_caption_bar( HDC hdc, const RECT *rect, DWORD style, BOOL activ
     }
     else
     {
-        DWORD color = active ? COLOR_ACTIVECAPTION : COLOR_INACTIVECAPTION;
-        fill_rect( hdc, rect, get_sys_color_brush( color ));
+        if (win10_titlebar_enabled())
+        {
+            COLORREF bg, fg;
+            HBRUSH brush;
+
+            w10_caption_colors( active, &bg, &fg );
+            brush = NtGdiCreateSolidBrush( bg, NULL );
+            fill_rect( hdc, rect, brush );
+            NtGdiDeleteObjectApp( brush );
+        }
+        else
+        {
+            DWORD color = active ? COLOR_ACTIVECAPTION : COLOR_INACTIVECAPTION;
+            fill_rect( hdc, rect, get_sys_color_brush( color ));
+        }
     }
 }
 
@@ -1334,13 +1356,15 @@ static void draw_w10_caption_button( HDC dc, const RECT *r, UINT flags )
     BOOL pushed = (flags & DFCS_PUSHED) != 0, disabled = (flags & DFCS_INACTIVE) != 0;
     BOOL hot = (w10_ctx.hot || pushed) && !disabled;
     UINT kind = flags & 0xf;
-    COLORREF bg = get_sys_color( w10_ctx.active ? COLOR_ACTIVECAPTION : COLOR_INACTIVECAPTION );
-    COLORREF fg = get_sys_color( w10_ctx.active ? COLOR_CAPTIONTEXT : COLOR_INACTIVECAPTIONTEXT );
+    COLORREF bg, fg;
     int dpi = get_thread_dpi(), h = max( 4, muldiv( 5, dpi, 96 ) ), pw = max( 1, dpi / 96 );
     int xc = (r->left + r->right) / 2, yc = (r->top + r->bottom) / 2;
     HBRUSH brush;
     HPEN pen, prev_pen;
 
+    w10_caption_colors( w10_ctx.active, &bg, &fg );
+    if (!w10_ctx.active) fg = RGB(153,153,153);
+    if (!w10_ctx.active && hot) fg = RGB(0,0,0);
     if (hot)
     {
         if (kind == DFCS_CAPTIONCLOSE)
@@ -1348,9 +1372,9 @@ static void draw_w10_caption_button( HDC dc, const RECT *r, UINT flags )
             bg = pushed ? RGB(241,112,122) : RGB(232,17,35);
             fg = RGB(255,255,255);
         }
-        else bg = w10_blend( bg, fg, pushed ? 38 : 20 );
+        else bg = pushed ? RGB(204,204,204) : RGB(229,229,229);
     }
-    if (disabled) fg = w10_blend( bg, fg, 40 );
+    if (disabled) fg = w10_blend( bg, RGB(160,160,160), 70 );
 
     brush = NtGdiCreateSolidBrush( bg, NULL );
     fill_rect( dc, r, brush );
@@ -1757,7 +1781,14 @@ static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
         else
             hFont = NtGdiHfontCreate( &nclm.lfCaptionFont, sizeof(nclm.lfCaptionFont), 0, 0, NULL );
         hOldFont = NtGdiSelectFont( hdc, hFont );
-        if (active)
+        if (win10_titlebar_enabled())
+        {
+            COLORREF bg, fg;
+
+            w10_caption_colors( active, &bg, &fg );
+            NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor, fg, NULL );
+        }
+        else if (active)
             NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor, get_sys_color( COLOR_CAPTIONTEXT ), NULL );
         else
             NtGdiGetAndSetDCDword( hdc, NtGdiSetTextColor, get_sys_color( COLOR_INACTIVECAPTIONTEXT ), NULL );

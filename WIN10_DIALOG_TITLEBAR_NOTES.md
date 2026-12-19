@@ -70,3 +70,19 @@ address bar (Ctrl = copy, Esc = cancel), Size all columns, Options, Clear Open/S
 ## WinShellFM removed
 The Files (WinShellFM) app, its `winshellfm/` folder, workflow build step, setup entries and settings are gone. Setup (and the .bat) delete a
 `winshellfm.exe` that an older install left in the Windows folders.
+
+## Open / Save dialog - fast mode (this round)
+- The slow shell view is no longer used. The dialog lists a folder itself (FindFirstFileEx, a virtual list, one icon lookup per file type), so
+  opening folders and files is immediate. Back / Forward / Up / New folder, the file type box and the typed-path "browse" action all work on that list.
+  `HKCU\Software\Wine\FileDialog\FastView` = 0 switches back to the shell view.
+- Typing in the File name box drops down the recently opened / saved / selected files that match (plus files of the open folder); Up / Down / Enter / Esc work, a click picks one.
+- Left pane: "Quick access" and "This PC" sections. "+ Add the current folder" pins the open folder; right-click a pinned folder to remove it.
+  Drive labels are no longer read from the drives (that was slow).
+- Bigger window, lighter left pane, Segoe UI font when present.
+
+## Title bar (win32u)
+White Windows 10 caption (grey text when inactive), flat 46 x 30 buttons, grey hover, red close. The earlier build step stopped before it started
+(a grep inside `bash -e`); that is fixed, and `build_win32u.log` is always written now.
+
+## Taskbar
+Always raised above application windows: on every tick while another program has the focus, and at once when a window is shown or activated.

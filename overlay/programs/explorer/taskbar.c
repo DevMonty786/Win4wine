@@ -50,7 +50,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(explorer);
 #define TIMER_SYNC        21
 #define TIMER_BOOT        22
 #define TIMER_TOP         23
-#define TOP_MS            60
+#define TOP_MS            40
 #define WM_FG_CHANGED     (WM_APP + 17)
 #define BOOT_OK_MS        6000
 #define POLL_MS           100
@@ -2101,22 +2101,43 @@ static BOOL covered_by_other( HWND wnd )
 /* Full-screen programs (games...) raise themselves into the topmost band after the taskbar did.
  * Every 150 ms, if anything of another program ended up above the bar (or the reveal bar), put it
  * back on top without activating or moving it. */
+static BOOL foreign_foreground(void)
+{
+    HWND fg = GetForegroundWindow();
+    DWORD pid = 0;
+
+    if (!fg) return FALSE;
+    GetWindowThreadProcessId( fg, &pid );
+    return pid != GetCurrentProcessId();
+}
+
+static void raise_topmost( HWND w )
+{
+    SetWindowPos( w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING );
+}
+
+/* The taskbar (or the reveal bar while it is hidden) is always above every application window: while another
+ * program has the focus it is raised on every tick, otherwise only when something covers it. */
 static void keep_on_top(void)
 {
+    BOOL force;
+
     if (!tray_wnd) return;
-    if (tb_cfg.always_on_top && !hidden && IsWindowVisible( tray_wnd ) && covered_by_other( tray_wnd ))
-        SetWindowPos( tray_wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
-    if (hidden && reveal_wnd && IsWindowVisible( reveal_wnd ) && covered_by_other( reveal_wnd ))
-        SetWindowPos( reveal_wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
+    force = foreign_foreground();
+    if (!hidden && IsWindowVisible( tray_wnd ) && (force || covered_by_other( tray_wnd ))) raise_topmost( tray_wnd );
+    if (hidden && reveal_wnd && IsWindowVisible( reveal_wnd ) && (force || covered_by_other( reveal_wnd ))) raise_topmost( reveal_wnd );
     start_panel_keep_on_top();          /* applications always stay behind the Start panel as well */
 }
 
 /* react at once when another program takes the foreground (full-screen games raise themselves then) */
-static HWINEVENTHOOK fg_hook;
+static HWINEVENTHOOK fg_hook, fg_hook2;
+
+static volatile LONG fg_pending;
 
 static void CALLBACK fg_event_proc( HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG obj, LONG child, DWORD tid, DWORD time )
 {
-    if (tray_wnd) PostMessageW( tray_wnd, WM_FG_CHANGED, 0, 0 );
+    if (event != EVENT_SYSTEM_FOREGROUND && obj != OBJID_WINDOW) return;
+    if (tray_wnd && !InterlockedExchange( &fg_pending, 1 )) PostMessageW( tray_wnd, WM_FG_CHANGED, 0, 0 );
 }
 
 /* When the driver ignores SPI_SETWORKAREA, maximized windows would run underneath the bar. Windows
@@ -2294,6 +2315,7 @@ BOOL taskbar_handle_message( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT 
         return ui_menu_handle( msg, lp, result );
 
     case WM_FG_CHANGED:
+        InterlockedExchange( &fg_pending, 0 );
         keep_on_top();
         update_fullscreen_state();
         *result = 0;
@@ -2365,6 +2387,7 @@ void taskbar_init( HWND hwnd )
     SetTimer( hwnd, TIMER_BOOT, BOOT_OK_MS, NULL );
     SetTimer( hwnd, TIMER_TOP, TOP_MS, NULL );
     if (!fg_hook) fg_hook = SetWinEventHook( EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, fg_event_proc, 0, 0, WINEVENT_OUTOFCONTEXT );
+    if (!fg_hook2) fg_hook2 = SetWinEventHook( EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, NULL, fg_event_proc, 0, 0, WINEVENT_OUTOFCONTEXT );
 }
 
 void taskbar_show(void)

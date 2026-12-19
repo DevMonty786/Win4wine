@@ -178,9 +178,8 @@ static void mirror_rect( RECT *rc )
 
 static COLORREF panel_bg(void)
 {
-    COLORREF base = tb_cfg.sp_use_color ? tb_cfg.sp_color : tb_base_color();
+    COLORREF base = tb_base_color();
 
-    if (tb_cfg.sp_use_color) return base;
     return ui_blend( base, ui_luma( base ) > 150 ? RGB(255,255,255) : RGB(0,0,0), 14 );
 }
 
@@ -888,7 +887,7 @@ static void layout_panel(void)
     case SP_VIEW_TILES: wl = S( 360 ); break;
     default:            wl = S( 296 ); break;
     }
-    bar_w = (bar_expanded && power_vertical()) ? S( 200 ) : S( 48 );   /* expanded strip pushes the content aside */
+    bar_w = S( 48 );
     avail_h = sh - (tb_is_horizontal() ? tb_cfg.thickness : 0) - S( 8 );
 
     for (ncols = 3; ncols > 0; ncols--)
@@ -922,6 +921,10 @@ static void layout_panel(void)
     default:              r_bar_base.top = panel_h - bar_t; C.bottom = panel_h - bar_t; break;
     }
     r_bar = r_bar_base;
+    if (bar_expanded && power_vertical())          /* expanded strip overlays the content */
+    {
+        if (pos == SP_POWER_LEFT) r_bar.right = S( 240 ); else r_bar.left = panel_w - S( 240 );
+    }
 
     /* user section on top of the content */
     SetRectEmpty( &r_user );
@@ -1037,41 +1040,6 @@ static void layout_panel(void)
 /* ---- liquid glass: only the panel BACKGROUND is glass (blurred wallpaper + tint + light edge).
  * Icons, tiles, text and glyphs are drawn afterwards, on top, completely unchanged. ---- */
 static struct ui_canvas glass_cv;
-
-/* optional background picture: scaled to cover the panel, blended with sp_bg_alpha */
-static DWORD *bgp_argb;
-static int bgp_size;
-static WCHAR bgp_path[MAX_PATH];
-
-static void draw_bg_picture( struct ui_canvas *c, int w, int h )
-{
-    int x, y, side;
-
-    if (!tb_cfg.sp_bg_image[0]) return;
-    if (!bgp_argb || lstrcmpW( bgp_path, tb_cfg.sp_bg_image ))
-    {
-        free( bgp_argb );
-        bgp_size = 256;
-        bgp_argb = malloc( (size_t)bgp_size * bgp_size * sizeof(DWORD) );
-        lstrcpynW( bgp_path, tb_cfg.sp_bg_image, MAX_PATH );
-        if (!bgp_argb || !ui_load_image_argb( tb_cfg.sp_bg_image, bgp_size, bgp_argb ))
-        {
-            free( bgp_argb );
-            bgp_argb = NULL;
-            return;
-        }
-    }
-    side = max( w, h );
-    for (y = 0; y < h; y++)
-        for (x = 0; x < w; x++)
-        {
-            DWORD p = bgp_argb[(y * bgp_size / side) * bgp_size + (x * bgp_size / side)];
-            DWORD a = (p >> 24) * tb_cfg.sp_bg_alpha / 100;
-
-            p = (p & 0x00ffffff) | (a << 24);
-            ui_blend_argb( c, x, y, &p, 1, 1 );
-        }
-}
 static BOOL glass_valid;
 static int glass_x, glass_y;
 
@@ -1079,37 +1047,21 @@ static void rebuild_glass( int x, int y )
 {
     RECT all, strip;
     COLORREF base = panel_bg();
-    int transp = tb_cfg.sp_transparency, alpha = 255 * (100 - transp) / 100;
+    int transp = max( 35, tb_cfg.transparency ), alpha = 255 * (100 - transp) / 100;
 
     glass_valid = FALSE;
     if (!tb_cfg.sp_glass || panel_w <= 0 || panel_h <= 0) return;
     if (!ui_canvas_resize( &glass_cv, panel_w, panel_h )) return;
 
     SetRect( &all, 0, 0, panel_w, panel_h );
-    if (tb_cfg.show_behind && panel && !IsWindowVisible( panel ))
-    {
-        /* the panel is not on screen yet, so the screen under it shows the windows behind it */
-        HDC scr = GetDC( NULL );
-
-        if (scr)
-        {
-            BitBlt( glass_cv.dc, 0, 0, panel_w, panel_h, scr, x, y, SRCCOPY );
-            ReleaseDC( NULL, scr );
-            GdiFlush();
-        }
-    }
-    if (!tb_cfg.show_behind || !panel || IsWindowVisible( panel ) || ui_canvas_looks_blank( &glass_cv ))
-    {
-        FillRect( glass_cv.dc, &all, GetSysColorBrush( COLOR_DESKTOP ) );
-        SetViewportOrgEx( glass_cv.dc, -x, -y, NULL );
-        PaintDesktop( glass_cv.dc );
-        SetViewportOrgEx( glass_cv.dc, 0, 0, NULL );
-        GdiFlush();
-    }
+    FillRect( glass_cv.dc, &all, GetSysColorBrush( COLOR_DESKTOP ) );
+    SetViewportOrgEx( glass_cv.dc, -x, -y, NULL );
+    PaintDesktop( glass_cv.dc );
+    SetViewportOrgEx( glass_cv.dc, 0, 0, NULL );
+    GdiFlush();
 
     ui_box_blur( &glass_cv, max( 2, tb_cfg.glass_blur ));
     ui_fill( &glass_cv, &all, base, alpha );
-    draw_bg_picture( &glass_cv, panel_w, panel_h );
 
     /* soft light falling from the top, plus specular rim lines */
     strip = all; strip.bottom = max( 4, panel_h * 40 / 100 );
@@ -1610,8 +1562,7 @@ static void paint_panel( HDC hdc )
     }
     else
     {
-        ui_fill( &cv, &all, bg, 255 * (100 - tb_cfg.sp_transparency / 2) / 100 );
-        draw_bg_picture( &cv, panel_w, panel_h );
+        ui_fill( &cv, &all, bg, 255 );
         ui_fill( &cv, &r_bar, bar_bg, 255 );
     }
     if (bar_expanded && power_vertical()) ui_fill( &cv, &r_bar, bg, 40 );
@@ -1719,27 +1670,8 @@ static void paint_panel( HDC hdc )
     /* ================= GDI pass: glyphs, icons, text ================= */
     SetBkMode( cv.dc, TRANSPARENT );
 
-    for (i = 0; i < BAR_COUNT; i++)
-    {
-        int gx, gy;
-
-        get_bar_item_rect( i, &r );
-        gx = (r.left + r.right) / 2;
-        gy = (r.top + r.bottom) / 2;
-        if (power_vertical() && bar_expanded) gx = mirrored() ? r.right - S( 24 ) : r.left + S( 24 );
-        ui_draw_glyph( cv.dc, bar_glyph( i ), gx, gy, S( 20 ), fg );
-        if (bar_expanded && power_vertical())
-        {
-            RECT t = r;
-
-            if (mirrored()) { t.right = gx - S( 26 ); t.left += S( 8 ); }
-            else { t.left = gx + S( 26 ); t.right -= S( 8 ); }
-            SetTextColor( cv.dc, fg );
-            old_font = SelectObject( cv.dc, i == BAR_MENU ? font_head : font_ui );
-            DrawTextW( cv.dc, bar_label( i ), -1, &t, (mirrored() ? DT_RIGHT : DT_LEFT) | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX );
-            SelectObject( cv.dc, old_font );
-        }
-    }
+    /* the expanded hamburger strip is drawn last, on top: keep the list and tiles out of its area meanwhile */
+    if (bar_expanded && power_vertical()) ExcludeClipRect( cv.dc, r_bar.left, r_bar.top, r_bar.right, r_bar.bottom );
 
     if (!IsRectEmpty( &r_user ))
     {
@@ -1958,6 +1890,41 @@ static void paint_panel( HDC hdc )
             DrawIconEx( cv.dc, (g.left + g.right - isz) / 2, g.top + (h - isz) / 2, tile_icons[drag_tile], isz, isz, 0, NULL, DI_NORMAL );
         }
     }
+
+    /* ---- the power / hamburger strip ---- */
+    SelectClipRgn( cv.dc, NULL );
+    if (bar_expanded && power_vertical())              /* opaque, so nothing of the app list shows through */
+    {
+        HBRUSH strip = CreateSolidBrush( bar_bg ), edge = CreateSolidBrush( ui_blend( bar_bg, fg, 30 ) );
+        RECT line = r_bar;
+
+        FillRect( cv.dc, &r_bar, strip );
+        if (power_pos() == SP_POWER_LEFT) line.left = line.right - 1; else line.right = line.left + 1;
+        FillRect( cv.dc, &line, edge );
+        DeleteObject( strip ); DeleteObject( edge );
+    }
+    for (i = 0; i < BAR_COUNT; i++)
+    {
+        int gx, gy;
+
+        get_bar_item_rect( i, &r );
+        gx = (r.left + r.right) / 2;
+        gy = (r.top + r.bottom) / 2;
+        if (power_vertical() && bar_expanded) gx = mirrored() ? r.right - S( 24 ) : r.left + S( 24 );
+        ui_draw_glyph( cv.dc, bar_glyph( i ), gx, gy, S( 20 ), fg );
+        if (bar_expanded && power_vertical())
+        {
+            RECT t = r;
+
+            if (mirrored()) { t.right = gx - S( 26 ); t.left += S( 8 ); }
+            else { t.left = gx + S( 26 ); t.right -= S( 8 ); }
+            SetTextColor( cv.dc, fg );
+            old_font = SelectObject( cv.dc, i == BAR_MENU ? font_head : font_ui );
+            DrawTextW( cv.dc, bar_label( i ), -1, &t, (mirrored() ? DT_RIGHT : DT_LEFT) | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX );
+            SelectObject( cv.dc, old_font );
+        }
+    }
+
 
     BitBlt( hdc, 0, 0, panel_w, panel_h, cv.dc, 0, 0, SRCCOPY );
     (void)y;

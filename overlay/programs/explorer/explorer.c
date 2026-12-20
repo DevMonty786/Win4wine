@@ -11529,7 +11529,7 @@ static LRESULT CALLBACK ow_proc( HWND h, UINT m, WPARAM wp, LPARAM lp )
                     if (k == o->n) o->n++;
                     SetWindowTextW( o->filt, L"" );
                     ow_fill( o );
-                    for (k = 0; k < o->nvis; k++) if (!lstrcmpiW( o->app[o->vis[k]].exe, tg )) { LVITEMW _li; memset( &_li, 0, sizeof(_li) ); _li.state = LVIS_SELECTED | LVIS_FOCUSED; _li.stateMask = LVIS_SELECTED | LVIS_FOCUSED; SendMessageW( o->lv, LVM_SETITEMSTATE, (WPARAM)(k), (LPARAM)&_li ); } SendMessageW( o->lv, LVM_ENSUREVISIBLE, k, FALSE ); break; }
+                    for (k = 0; k < o->nvis; k++) if (!lstrcmpiW( o->app[o->vis[k]].exe, tg )) { { LVITEMW _li; memset( &_li, 0, sizeof(_li) ); _li.state = LVIS_SELECTED | LVIS_FOCUSED; _li.stateMask = LVIS_SELECTED | LVIS_FOCUSED; SendMessageW( o->lv, LVM_SETITEMSTATE, (WPARAM)(k), (LPARAM)&_li ); } SendMessageW( o->lv, LVM_ENSUREVISIBLE, k, FALSE ); break; }
                     ow_use_selected( o );
                 }
             }

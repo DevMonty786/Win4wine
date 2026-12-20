@@ -1366,6 +1366,9 @@ static BOOL fa_view_keep;
 static BOOL fa_view_item_open( const WCHAR *name );
 static void fa_nav_open( int cmd );
 static void nav_icons_apply( void );
+static void modal_dispatch( HWND wnd, MSG *m );
+static void search_ext_menu( void );
+static void search_hist_menu( void );
 static void make_toggle( HWND btn );
 static HICON file_icon_real( const WCHAR *path, BOOL large );
 static void lnk_target( const WCHAR *lnk, WCHAR *out, int len );
@@ -11375,7 +11378,7 @@ static void ow_fill( struct ow *o )
         SendMessageW( o->lv, LVM_SETITEMW, 0, (LPARAM)&li );
         o->nvis++;
     }
-    if (o->nvis) ListView_SetItemState( o->lv, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED );
+    if (o->nvis) { LVITEMW _li; memset( &_li, 0, sizeof(_li) ); _li.state = LVIS_SELECTED | LVIS_FOCUSED; _li.stateMask = LVIS_SELECTED | LVIS_FOCUSED; SendMessageW( o->lv, LVM_SETITEMSTATE, (WPARAM)(0), (LPARAM)&_li ); }
 }
 
 static void ow_use_selected( struct ow *o )
@@ -11417,10 +11420,10 @@ static LRESULT CALLBACK ow_proc( HWND h, UINT m, WPARAM wp, LPARAM lp )
         o->lv = CreateWindowExW( WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER,
                                  mg, y, W - 2 * mg, S( 290 ), h, (HMENU)(INT_PTR)301, fm_inst, NULL );
         SendMessageW( o->lv, WM_SETFONT, (WPARAM)font_ui, TRUE );
-        ListView_SetExtendedListViewStyle( o->lv, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER );
-        ListView_SetBkColor( o->lv, thm.bg ); ListView_SetTextBkColor( o->lv, thm.bg ); ListView_SetTextColor( o->lv, thm.text );
+        SendMessageW( o->lv, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER );
+        SendMessageW( o->lv, LVM_SETBKCOLOR, 0, (LPARAM)thm.bg ); SendMessageW( o->lv, LVM_SETTEXTBKCOLOR, 0, (LPARAM)thm.bg ); SendMessageW( o->lv, LVM_SETTEXTCOLOR, 0, (LPARAM)thm.text );
         o->il = ImageList_Create( S( 24 ), S( 24 ), ILC_COLOR32 | ILC_MASK, 32, 32 );
-        ListView_SetImageList( o->lv, o->il, LVSIL_SMALL );
+        SendMessageW( o->lv, LVM_SETIMAGELIST, LVSIL_SMALL, (LPARAM)o->il );
         memset( &col, 0, sizeof(col) );
         col.mask = LVCF_WIDTH; col.cx = S( 200 );
         SendMessageW( o->lv, LVM_INSERTCOLUMNW, 0, (LPARAM)&col );
@@ -11526,7 +11529,7 @@ static LRESULT CALLBACK ow_proc( HWND h, UINT m, WPARAM wp, LPARAM lp )
                     if (k == o->n) o->n++;
                     SetWindowTextW( o->filt, L"" );
                     ow_fill( o );
-                    for (k = 0; k < o->nvis; k++) if (!lstrcmpiW( o->app[o->vis[k]].exe, tg )) { ListView_SetItemState( o->lv, k, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED ); ListView_EnsureVisible( o->lv, k, FALSE ); break; }
+                    for (k = 0; k < o->nvis; k++) if (!lstrcmpiW( o->app[o->vis[k]].exe, tg )) { LVITEMW _li; memset( &_li, 0, sizeof(_li) ); _li.state = LVIS_SELECTED | LVIS_FOCUSED; _li.stateMask = LVIS_SELECTED | LVIS_FOCUSED; SendMessageW( o->lv, LVM_SETITEMSTATE, (WPARAM)(k), (LPARAM)&_li ); } SendMessageW( o->lv, LVM_ENSUREVISIBLE, k, FALSE ); break; }
                     ow_use_selected( o );
                 }
             }
@@ -12923,10 +12926,10 @@ static LRESULT on_notify( NMHDR *nh )
             NMLISTVIEW *nl = (NMLISTVIEW *)nh;
 
             /* like other file managers: dragging an unselected item selects it first */
-            if (nl->iItem >= 0 && !(ListView_GetItemState( list_wnd, nl->iItem, LVIS_SELECTED ) & LVIS_SELECTED))
+            if (nl->iItem >= 0 && !(SendMessageW( list_wnd, LVM_GETITEMSTATE, (WPARAM)nl->iItem, LVIS_SELECTED ) & LVIS_SELECTED))
             {
-                ListView_SetItemState( list_wnd, -1, 0, LVIS_SELECTED );
-                ListView_SetItemState( list_wnd, nl->iItem, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED );
+                { LVITEMW _li; memset( &_li, 0, sizeof(_li) ); _li.state = 0; _li.stateMask = LVIS_SELECTED; SendMessageW( list_wnd, LVM_SETITEMSTATE, (WPARAM)(-1), (LPARAM)&_li ); }
+                { LVITEMW _li; memset( &_li, 0, sizeof(_li) ); _li.state = LVIS_SELECTED | LVIS_FOCUSED; _li.stateMask = LVIS_SELECTED | LVIS_FOCUSED; SendMessageW( list_wnd, LVM_SETITEMSTATE, (WPARAM)(nl->iItem), (LPARAM)&_li ); }
                 update_selection_info();
             }
             if (cur_path[0] && !in_search_results && sel_count > 0 && !dnd_active)

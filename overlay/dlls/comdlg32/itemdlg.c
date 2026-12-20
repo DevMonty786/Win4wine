@@ -2884,6 +2884,20 @@ static void w10_fallback_browse(FileDialogImpl *This)
     if (psi && This->peb) IExplorerBrowser_BrowseToObject(This->peb, (IUnknown *)psi, SBSP_DEFBROWSER);
 }
 
+/* anything goes wrong while the new panes are made: remove them and use the plain shell view */
+static void w10_abort_panes(FileDialogImpl *This)
+{
+    if (This->w10_nav) DestroyWindow(This->w10_nav);
+    if (This->w10_search) DestroyWindow(This->w10_search);
+    if (This->w10_results) DestroyWindow(This->w10_results);
+    if (This->w10_files) DestroyWindow(This->w10_files);
+    if (This->w10_suggest) DestroyWindow(This->w10_suggest);
+    if (This->w10_drop) DestroyWindow(This->w10_drop);
+    This->w10_nav = This->w10_search = This->w10_results = This->w10_files = This->w10_suggest = This->w10_drop = NULL;
+    w10_files_free(This);
+    if (This->w10_fast) w10_fallback_browse(This);
+}
+
 static void w10_create(FileDialogImpl *This)
 {
     HWND dlg = This->dlg_hwnd;
@@ -2917,17 +2931,12 @@ static void w10_create(FileDialogImpl *This)
                                         0, 0, 100, 100, dlg, (HMENU)IDC_W10_RESULTS, inst, NULL);
     This->w10_suggest = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, L"LISTBOX", L"",
                                         WS_POPUP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-                                        0, 0, 100, 100, dlg, (HMENU)IDC_W10_SUGGEST, inst, NULL);
+                                        0, 0, 100, 100, dlg, NULL, inst, NULL);
+    if (This->w10_suggest) SetWindowLongPtrW(This->w10_suggest, GWLP_ID, IDC_W10_SUGGEST);   /* a popup takes no id as menu handle */
     if (!This->w10_nav || !This->w10_search || !This->w10_results || !This->w10_files || !This->w10_suggest)
     {
         /* could not make the extra controls: keep the plain dialog, never a half-built one */
-        if (This->w10_nav) DestroyWindow(This->w10_nav);
-        if (This->w10_search) DestroyWindow(This->w10_search);
-        if (This->w10_results) DestroyWindow(This->w10_results);
-        if (This->w10_files) DestroyWindow(This->w10_files);
-        if (This->w10_suggest) DestroyWindow(This->w10_suggest);
-        This->w10_nav = This->w10_search = This->w10_results = This->w10_files = This->w10_suggest = NULL;
-        if (This->w10_fast) w10_fallback_browse(This);
+        w10_abort_panes(This);
         return;
     }
 
@@ -2992,8 +3001,13 @@ static void w10_create(FileDialogImpl *This)
 
         start[0] = 0;
         if (psi && SUCCEEDED(IShellItem_GetDisplayName(psi, SIGDN_FILESYSPATH, &name)) && name) { lstrcpynW(start, name, MAX_PATH); CoTaskMemFree(name); }
-        if (!start[0]) SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, 0, start);
+        if (!start[0] || GetFileAttributesW(start) == INVALID_FILE_ATTRIBUTES) SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, 0, start);
         w10_files_load(This, start, TRUE);
+        if (!This->w10_ent || !This->w10_dir[0])                          /* nothing could be listed: use "This PC" */
+        {
+            w10_files_load(This, L"", TRUE);
+            if (!This->w10_ent) w10_abort_panes(This);
+        }
     }
 }
 
@@ -3086,13 +3100,14 @@ static void w10_layout(FileDialogImpl *This, const RECT *toolbar_rc, RECT *eb, c
 {
     int dpi = This->dpi_x ? This->dpi_x : 96;
 
+    int navw = MulDiv(150, dpi, 96), sw = MulDiv(210, dpi, 96), sh = max(toolbar_rc->bottom - toolbar_rc->top, MulDiv(22, dpi, 96));
+
     if (!w10_ready(This))
     {
         SetRectEmpty(nav);
         SetRectEmpty(search);
         return;
     }
-    int navw = MulDiv(150, dpi, 96), sw = MulDiv(210, dpi, 96), sh = max(toolbar_rc->bottom - toolbar_rc->top, MulDiv(22, dpi, 96));
 
     nav->left = eb->left;
     nav->top = eb->top;

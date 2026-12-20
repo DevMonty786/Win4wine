@@ -1420,18 +1420,10 @@ static void draw_w10_caption_button( HDC dc, const RECT *r, UINT flags )
     NtGdiDeleteObjectApp( pen );
 }
 
-static BOOL w10_caption_active( HWND hwnd )
-{
-    WND *win = get_win_ptr( hwnd );
-    BOOL active = FALSE;
+/* whether the window being painted is the active one: remembered from draw_nc_caption(), so no window lock is
+ * needed while the buttons are drawn or tracked */
+static BOOL w10_cur_active;
 
-    if (win && win != WND_OTHER_PROCESS)
-    {
-        active = (win->flags & WIN_NCACTIVATED) != 0;
-        release_win_ptr( win );
-    }
-    return active;
-}
 
 /* the pointer is over a caption button: remember which one and repaint the title bar */
 static void w10_set_hot( HWND hwnd, int hit )
@@ -1640,7 +1632,7 @@ static void draw_close_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
     if (grayed) flags |= DFCS_INACTIVE;
     if (win10_titlebar_enabled() && !(ex_style & WS_EX_TOOLWINDOW))
     {
-        w10_ctx.on = TRUE; w10_ctx.active = w10_caption_active( hwnd );
+        w10_ctx.on = TRUE; w10_ctx.active = w10_cur_active;
         w10_ctx.hot = w10_hot_wnd == hwnd && w10_hot_hit == HTCLOSE;
     }
     draw_frame_caption( hdc, &rect, flags );
@@ -1673,7 +1665,7 @@ static void draw_max_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
     if (grayed) flags |= DFCS_INACTIVE;
     if (win10_titlebar_enabled())
     {
-        w10_ctx.on = TRUE; w10_ctx.active = w10_caption_active( hwnd );
+        w10_ctx.on = TRUE; w10_ctx.active = w10_cur_active;
         w10_ctx.hot = w10_hot_wnd == hwnd && w10_hot_hit == HTMAXBUTTON;
     }
     draw_frame_caption( hdc, &rect, flags );
@@ -1710,7 +1702,7 @@ static void draw_min_button( HWND hwnd, HDC hdc, BOOL down, BOOL grayed )
     if (grayed) flags |= DFCS_INACTIVE;
     if (win10_titlebar_enabled())
     {
-        w10_ctx.on = TRUE; w10_ctx.active = w10_caption_active( hwnd );
+        w10_ctx.on = TRUE; w10_ctx.active = w10_cur_active;
         w10_ctx.hot = w10_hot_wnd == hwnd && w10_hot_hit == HTMINBUTTON;
     }
     draw_frame_caption( hdc, &rect, flags );
@@ -1721,6 +1713,8 @@ static void draw_nc_caption( HDC hdc, RECT *rect, HWND hwnd, DWORD  style,
                              DWORD  ex_style, BOOL active )
 {
     RECT  r = *rect;
+
+    w10_cur_active = active;
     WCHAR buffer[256];
     HPEN prev_pen;
     HMENU sys_menu;

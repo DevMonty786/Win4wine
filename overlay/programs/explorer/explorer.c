@@ -5991,7 +5991,21 @@ static void dnd_ole_start( void )
         }
         n++;
     }
-    if (n && parent && SUCCEEDED( SHCreateDataObject( parent, n, child, NULL, &IID_IDataObject, (void **)&dobj ) ) && dobj)
+    if (n && parent)
+    {
+        IShellFolder *desk = NULL, *sf = NULL;
+
+        if (SUCCEEDED( SHGetDesktopFolder( &desk ) ))
+        {
+            if (SUCCEEDED( IShellFolder_BindToObject( desk, parent, NULL, &IID_IShellFolder, (void **)&sf ) ))
+            {
+                if (FAILED( IShellFolder_GetUIObjectOf( sf, main_wnd, n, child, &IID_IDataObject, NULL, (void **)&dobj ) )) dobj = NULL;
+                IShellFolder_Release( sf );
+            }
+            IShellFolder_Release( desk );
+        }
+    }
+    if (dobj)
     {
         DoDragDrop( dobj, &src, DROPEFFECT_COPY | DROPEFFECT_MOVE, &eff );
         IDataObject_Release( dobj );

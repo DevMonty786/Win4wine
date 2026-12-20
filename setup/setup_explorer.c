@@ -1085,6 +1085,20 @@ static BOOL read_items_page( void )
         for (i = 0; i < N_COMP && i < 8; i++) comps += g_comp[i].selected;
     }
     g_ask_retry = SendMessageW( g_chk_retry, BM_GETCHECK, 0, 0 ) == BST_CHECKED;
+    if (g_comp[2].selected &&
+        MessageBoxW( g_wnd, L"win32u is a core part of Wine. If your container was built from a different Wine source than this "
+                            L"build, the container may not start any more.\n\n"
+                            L"Setup keeps win32u.dll.orig and win32u.so.orig. If the container does not start, rename those two "
+                            L"files back with Winlator's file manager (Z:\\opt\\wine\\lib\\wine\\x86_64-windows and x86_64-unix) "
+                            L"or restore them from the .orig copies.\n\nInstall win32u anyway?",
+                    L"Custom Explorer Setup", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 ) != IDYES)
+    {
+        g_comp[2].selected = g_comp[3].selected = FALSE;
+        SendMessageW( g_chk_comp[2], BM_SETCHECK, BST_UNCHECKED, 0 );
+        SendMessageW( g_chk_comp[3], BM_SETCHECK, BST_UNCHECKED, 0 );
+        comps = 0;
+        for (i = 0; i < N_COMP && i < 8; i++) comps += g_comp[i].selected;
+    }
     if (!comps || !locs)
     {
         MessageBoxW( g_wnd, L"Tick at least one file and one folder.", L"Custom Explorer Setup", MB_OK | MB_ICONINFORMATION );

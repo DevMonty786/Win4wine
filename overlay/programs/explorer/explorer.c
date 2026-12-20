@@ -1366,6 +1366,18 @@ static BOOL fa_view_keep;
 static BOOL fa_view_item_open( const WCHAR *name );
 static void fa_nav_open( int cmd );
 static void nav_icons_apply( void );
+static BOOL fm_get_open_file( OPENFILENAMEW *ofn )
+{
+    BOOL (WINAPI *pfn)( LPOPENFILENAMEW );
+    HMODULE lib = LoadLibraryW( L"comdlg32.dll" );
+    BOOL ok;
+
+    if (!lib) return FALSE;
+    pfn = (void *)GetProcAddress( lib, "GetOpenFileNameW" );
+    ok = pfn ? pfn( ofn ) : FALSE;
+    FreeLibrary( lib );
+    return ok;
+}
 static void modal_dispatch( HWND wnd, MSG *m );
 static void search_ext_menu( void );
 static void search_hist_menu( void );
@@ -8218,7 +8230,7 @@ static LRESULT CALLBACK fa_form_proc( HWND h, UINT m, WPARAM wp, LPARAM lp )
                 memset( &ofn, 0, sizeof(ofn) );
                 ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = h; ofn.lpstrFile = p; ofn.nMaxFile = MAX_PATH;
                 ofn.lpstrFilter = L"All files\0*.*\0"; ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
-                if (GetOpenFileNameW( &ofn )) SetWindowTextW( fl->hw, p );
+                if (fm_get_open_file( &ofn )) SetWindowTextW( fl->hw, p );
                 return 0;
             }
             memset( &bi, 0, sizeof(bi) );
@@ -11512,7 +11524,7 @@ static LRESULT CALLBACK ow_proc( HWND h, UINT m, WPARAM wp, LPARAM lp )
             ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = h; ofn.lpstrFile = p; ofn.nMaxFile = MAX_PATH;
             ofn.lpstrFilter = L"Programs (*.exe)\0*.exe\0Shortcuts (*.lnk)\0*.lnk\0All files\0*.*\0"; ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
             ofn.lpstrTitle = L"Choose another application";
-            if (GetOpenFileNameW( &ofn ))
+            if (fm_get_open_file( &ofn ))
             {
                 WCHAR tg[MAX_PATH];
 

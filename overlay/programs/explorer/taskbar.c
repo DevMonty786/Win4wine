@@ -1105,7 +1105,12 @@ static BOOL CALLBACK fullscreen_enum( HWND hwnd, LPARAM lp )
     DWORD pid;
     HMONITOR mon;
 
-    if (!IsWindowVisible( hwnd ) || IsIconic( hwnd ) || !IsZoomed( hwnd )) return TRUE;
+    if (!IsWindowVisible( hwnd ) || IsIconic( hwnd ) || !IsZoomed( hwnd ))
+    {
+        if (GetPropW( hwnd, L"WinShellFS" )) RemovePropW( hwnd, L"WinShellFS" );   /* restored: may be adjusted again later */
+        return TRUE;
+    }
+    if (GetPropW( hwnd, L"WinShellFS" )) return TRUE;           /* done once per maximize: never fight the program over its size */
     if (GetWindow( hwnd, GW_OWNER ) || (GetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW)) return TRUE;
     if (!(GetWindowLongW( hwnd, GWL_STYLE ) & WS_CAPTION)) return TRUE;
     GetWindowThreadProcessId( hwnd, &pid );
@@ -1117,9 +1122,10 @@ static BOOL CALLBACK fullscreen_enum( HWND hwnd, LPARAM lp )
     if (!GetMonitorInfoW( mon, &mi )) return TRUE;
     mr = mi.rcMonitor;
     GetWindowRect( hwnd, &wr );
-    if (wr.left == mr.left && wr.top == mr.top && wr.right == mr.right && wr.bottom == mr.bottom) return TRUE;
+    SetPropW( hwnd, L"WinShellFS", (HANDLE)1 );
+    /* a window that already covers the whole screen (also with its frame outside it) is left alone */
+    if (wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom) return TRUE;
 
-    /* the frame is part of the window rect: push it just past the screen so only the client shows */
     SetWindowPos( hwnd, HWND_TOP, mr.left, mr.top, mr.right - mr.left, mr.bottom - mr.top,
                   SWP_NOACTIVATE | SWP_FRAMECHANGED );
     return TRUE;
@@ -2113,6 +2119,11 @@ static BOOL foreign_foreground(void)
 
 static void raise_topmost( HWND w )
 {
+    static DWORD last;
+    DWORD now = GetTickCount();
+
+    if (now - last < 120) return;               /* never restack faster than this: the X server and the programs must keep up */
+    last = now;
     SetWindowPos( w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING );
 }
 
@@ -2123,7 +2134,7 @@ static void keep_on_top(void)
     BOOL force;
 
     if (!tray_wnd) return;
-    force = foreign_foreground();
+    force = foreign_foreground() && !tb_safe_mode;
     if (!hidden && IsWindowVisible( tray_wnd ) && (force || covered_by_other( tray_wnd ))) raise_topmost( tray_wnd );
     if (hidden && reveal_wnd && IsWindowVisible( reveal_wnd ) && (force || covered_by_other( reveal_wnd ))) raise_topmost( reveal_wnd );
     start_panel_keep_on_top();          /* applications always stay behind the Start panel as well */
@@ -2386,8 +2397,8 @@ void taskbar_init( HWND hwnd )
     SetTimer( hwnd, TIMER_SYNC, SYNC_MS, NULL );
     SetTimer( hwnd, TIMER_BOOT, BOOT_OK_MS, NULL );
     SetTimer( hwnd, TIMER_TOP, TOP_MS, NULL );
-    if (!fg_hook) fg_hook = SetWinEventHook( EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, fg_event_proc, 0, 0, WINEVENT_OUTOFCONTEXT );
-    if (!fg_hook2) fg_hook2 = SetWinEventHook( EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, NULL, fg_event_proc, 0, 0, WINEVENT_OUTOFCONTEXT );
+    if (!tb_safe_mode && !fg_hook) fg_hook = SetWinEventHook( EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, fg_event_proc, 0, 0, WINEVENT_OUTOFCONTEXT );
+    if (!tb_safe_mode && !fg_hook2) fg_hook2 = SetWinEventHook( EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, NULL, fg_event_proc, 0, 0, WINEVENT_OUTOFCONTEXT );
 }
 
 void taskbar_show(void)

@@ -1189,7 +1189,7 @@ struct pin_state
     RECT     rc;
 };
 
-enum { HIT_NONE, HIT_START, HIT_PIN, HIT_APP, HIT_CLOCK, HIT_NOTIF, HIT_DESK, HIT_EDGE };
+enum { HIT_NONE, HIT_START, HIT_PIN, HIT_APP, HIT_CLOCK, HIT_NOTIF, HIT_DESK, HIT_EDGE, HIT_STATUS };
 
 struct hit
 {
@@ -1217,8 +1217,13 @@ static BOOL sep_shown, clock_shown, desk_shown;
 /* notifications / messages button and its flyout */
 enum { AC_WIFI, AC_BT, AC_FLIGHT, AC_DND, AC_NIGHT, AC_VPN };
 enum { ICO_WIFI, ICO_BT, ICO_FLIGHT, ICO_MOON, ICO_SUN, ICO_SHIELD, ICO_BUBBLE, ICO_SPEAKER, ICO_GEAR, ICO_PENCIL, ICO_BATTERY };
-static RECT notif_rc;
-static BOOL notif_shown;
+static RECT notif_rc, status_rc;
+static BOOL notif_shown, status_shown;
+static HWND qs_wnd;
+static void sts_paint( HDC dc, COLORREF fg );
+static void sts_poll( void );
+static void toggle_status_flyout( void );
+static int  ac_slider[2] = { 70, 50 };           /* brightness, volume */
 static struct ui_canvas behind_cv;       /* what lies under the bar (windows + wallpaper) */
 static BOOL behind_valid, behind_in_capture, behind_dirty;
 static RECT behind_rc;
@@ -1699,7 +1704,7 @@ static void layout_taskbar(void)
     int total = horiz ? cw : ch;
     int cross = horiz ? ch : cw;
     int icx = GetSystemMetrics( SM_CXSMICON ) + 4, icy = GetSystemMetrics( SM_CYSMICON ) + 4;
-    int n_tray, tray_len = 0, clock_len = 0, desk_len = 0, notif_len = 0, tail_start, sep_len;
+    int n_tray, tray_len = 0, clock_len = 0, desk_len = 0, notif_len = 0, status_len = 0, tail_start, sep_len;
     int start_len, pins_len, avail, begin, pos, fit, count = 0, shown_count, i;
     struct app_item *app;
 
@@ -1760,13 +1765,17 @@ static void layout_taskbar(void)
     notif_shown = tb_cfg.show_notif_btn;
     if (notif_shown) notif_len = horiz ? ui_scale( 38 ) : ui_scale( 30 );
 
-    tail_start = total - desk_len - notif_len - clock_len - tray_len;
+    status_shown = horiz;
+    if (status_shown) status_len = ui_scale( 118 );
+
+    tail_start = total - desk_len - notif_len - clock_len - status_len - tray_len;
     if (tail_start < 0) tail_start = 0;
 
     make_rect( &desk_rc, total - desk_len, desk_len );
     make_rect( &notif_rc, total - desk_len - notif_len, notif_len );
     make_rect( &clock_rc, total - desk_len - notif_len - clock_len, clock_len );
     make_rect( &tray_rc, tail_start, tray_len );
+    if (status_shown) make_rect( &status_rc, tail_start + tray_len, status_len ); else SetRectEmpty( &status_rc );
 
     /* ---- front group: start, pins, separator, running apps ---- */
     start_len = btn_len;
@@ -2151,6 +2160,11 @@ static void paint_bar( HDC hdc, const RECT *clip )
         a = state_alpha( HIT_CLOCK, 0, NULL, cal_wnd && IsWindowVisible( cal_wnd ));
         if (a) ui_fill( &bb, &clock_rc, fg, a );
     }
+    if (status_shown)
+    {
+        a = state_alpha( HIT_STATUS, 0, NULL, qs_wnd && IsWindowVisible( qs_wnd ));
+        if (a) ui_fill( &bb, &status_rc, fg, a );
+    }
     if (notif_shown)
     {
         a = state_alpha( HIT_NOTIF, 0, NULL, ac_wnd && IsWindowVisible( ac_wnd ));
@@ -2207,6 +2221,7 @@ static void paint_bar( HDC hdc, const RECT *clip )
         }
         else DrawTextW( bb.dc, t, -1, &clock_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX );
     }
+    if (status_shown) sts_paint( bb.dc, fg );
     if (notif_shown)
     {
         int ncx = (notif_rc.left + notif_rc.right) / 2, ncy = (notif_rc.top + notif_rc.bottom) / 2;
@@ -2494,6 +2509,7 @@ static void hit_test( int x, int y, struct hit *h )
         if (PtInRect( &pin_states[i].rc, pt )) { h->kind = HIT_PIN; h->index = i; return; }
     LIST_FOR_EACH_ENTRY( app, &apps, struct app_item, entry )
         if (app->shown && PtInRect( &app->rc, pt )) { h->kind = HIT_APP; h->app = app; return; }
+    if (status_shown && PtInRect( &status_rc, pt )) { h->kind = HIT_STATUS; return; }
     if (clock_shown && PtInRect( &clock_rc, pt )) { h->kind = HIT_CLOCK; return; }
     if (notif_shown && PtInRect( &notif_rc, pt )) { h->kind = HIT_NOTIF; return; }
     if (desk_shown && PtInRect( &desk_rc, pt )) { h->kind = HIT_DESK; return; }
@@ -2753,7 +2769,6 @@ struct ac_notif { WCHAR title[64]; WCHAR text[256]; SYSTEMTIME time; };
 
 static struct ac_notif ac_list[AC_MAX];
 static BOOL ac_state[AC_TILES] = { TRUE, TRUE, FALSE, FALSE, FALSE, FALSE };
-static int  ac_slider[2] = { 70, 50 };           /* brightness, volume */
 static BOOL ac_loaded;
 static int  ac_drag = -1, ac_hot = -1;
 
@@ -3242,6 +3257,351 @@ static LRESULT CALLBACK ac_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
     return DefWindowProcW( hwnd, msg, wp, lp );
 }
 
+/* ------------------------------------------------------------------ */
+/* status icons on the bar: Wi-Fi / network, volume, battery            */
+/* (read from Android's /sys and /proc through the Z: drive when they   */
+/*  are there, otherwise from Windows)                                  */
+/* ------------------------------------------------------------------ */
+static struct
+{
+    int battery;              /* -1 = no battery */
+    BOOL charging;
+    int net;                  /* 0 not connected, 1 connected (wired / mobile), 2 Wi-Fi */
+    int bars;                 /* Wi-Fi signal, 0..4 */
+    int volume;               /* 0..100 */
+    BOOL muted;
+} sts = { -1, FALSE, 1, 4, 50, FALSE };
+static int qs_drag;
+
+static BOOL sts_read_file( const WCHAR *path, char *buf, int len )
+{
+    HANDLE f = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
+    DWORD n = 0;
+
+    buf[0] = 0;
+    if (f == INVALID_HANDLE_VALUE) return FALSE;
+    if (!ReadFile( f, buf, len - 1, &n, NULL )) n = 0;
+    CloseHandle( f );
+    buf[n] = 0;
+    return n > 0;
+}
+
+static void sts_poll( void )
+{
+    char b[512];
+    SYSTEM_POWER_STATUS ps;
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+    int bat = -1, net = 0, bars = 0;
+    BOOL chg = FALSE, found_sys = FALSE, wifi = FALSE;
+
+    if (sts_read_file( L"Z:\\sys\\class\\power_supply\\battery\\capacity", b, sizeof(b) ) && b[0] >= '0' && b[0] <= '9')
+    {
+        bat = atoi( b );
+        if (sts_read_file( L"Z:\\sys\\class\\power_supply\\battery\\status", b, sizeof(b) ))
+            chg = !strncmp( b, "Charging", 8 ) || !strncmp( b, "Full", 4 );
+    }
+    else if (GetSystemPowerStatus( &ps ) && ps.BatteryLifePercent <= 100)
+    {
+        bat = ps.BatteryLifePercent;
+        chg = (ps.ACLineStatus == 1);
+    }
+    h = FindFirstFileW( L"Z:\\sys\\class\\net\\*", &fd );
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            WCHAR p[MAX_PATH];
+
+            if (fd.cFileName[0] == '.' || !lstrcmpiW( fd.cFileName, L"lo" )) continue;
+            found_sys = TRUE;
+            wsprintfW( p, L"Z:\\sys\\class\\net\\%s\\operstate", fd.cFileName );
+            if (sts_read_file( p, b, sizeof(b) ) && (!strncmp( b, "up", 2 ) || !strncmp( b, "unknown", 7 )))
+            {
+                net = 1;
+                if (!_wcsnicmp( fd.cFileName, L"wlan", 4 ) || !_wcsnicmp( fd.cFileName, L"wifi", 4 )) { net = 2; wifi = TRUE; }
+            }
+        } while (FindNextFileW( h, &fd ) && net < 2);
+        FindClose( h );
+    }
+    if (!found_sys) net = 1;                      /* no /sys: assume the host network works */
+    if (wifi)
+    {
+        bars = 4;
+        if (sts_read_file( L"Z:\\proc\\net\\wireless", b, sizeof(b) ))
+        {
+            char *line = strchr( b, '\n' );
+
+            if (line) line = strchr( line + 1, '\n' );       /* skip the two header lines */
+            if (line && (line = strchr( line + 1, ':' )))
+            {
+                char *e;
+                double q;
+
+                strtol( line + 1, &e, 10 );                    /* status */
+                q = strtod( e, &e );                           /* link quality, 0..70 */
+                bars = q <= 0 ? 1 : q >= 55 ? 4 : q >= 40 ? 3 : q >= 25 ? 2 : 1;
+            }
+        }
+    }
+    sts.volume = ac_slider[1];
+    if (bat != sts.battery || chg != sts.charging || net != sts.net || bars != sts.bars)
+    {
+        sts.battery = bat; sts.charging = chg; sts.net = net; sts.bars = bars;
+        if (tray_wnd) invalidate_rect( &status_rc );
+        if (qs_wnd && IsWindowVisible( qs_wnd )) InvalidateRect( qs_wnd, NULL, FALSE );
+    }
+}
+
+static void sts_draw_wifi( HDC dc, int cx, int cy, COLORREF fg, COLORREF dim )
+{
+    int i, bw = ui_scale( 3 ), gap = ui_scale( 2 ), h0 = ui_scale( 4 ), step = ui_scale( 3 );
+    int x = cx - (4 * bw + 3 * gap) / 2, base = cy + ui_scale( 7 );
+    int on = sts.net == 0 ? 0 : (sts.net == 2 ? sts.bars : 4);
+
+    for (i = 0; i < 4; i++)
+    {
+        RECT r;
+        HBRUSH b = CreateSolidBrush( i < on ? fg : dim );
+
+        SetRect( &r, x + i * (bw + gap), base - h0 - i * step, x + i * (bw + gap) + bw, base );
+        FillRect( dc, &r, b );
+        DeleteObject( b );
+    }
+    if (!sts.net)
+    {
+        HPEN p = CreatePen( PS_SOLID, ui_scale( 2 ), RGB(220,70,70) );
+        HGDIOBJ op = SelectObject( dc, p );
+
+        MoveToEx( dc, cx - ui_scale( 8 ), cy - ui_scale( 7 ), NULL );
+        LineTo( dc, cx + ui_scale( 8 ), cy + ui_scale( 8 ) );
+        SelectObject( dc, op );
+        DeleteObject( p );
+    }
+}
+
+static void sts_draw_speaker( HDC dc, int cx, int cy, COLORREF fg, BOOL muted, int vol )
+{
+    POINT pt[6];
+    HBRUSH b = CreateSolidBrush( fg ), ob = SelectObject( dc, b );
+    HPEN p = CreatePen( PS_SOLID, max( 1, ui_scale( 1 ) ), fg ), op = SelectObject( dc, p );
+    int u = ui_scale( 1 ), x0 = cx - 8 * u;
+
+    pt[0].x = x0;           pt[0].y = cy - 3 * u;
+    pt[1].x = x0 + 4 * u;   pt[1].y = cy - 3 * u;
+    pt[2].x = x0 + 9 * u;   pt[2].y = cy - 7 * u;
+    pt[3].x = x0 + 9 * u;   pt[3].y = cy + 7 * u;
+    pt[4].x = x0 + 4 * u;   pt[4].y = cy + 3 * u;
+    pt[5].x = x0;           pt[5].y = cy + 3 * u;
+    Polygon( dc, pt, 6 );
+    SelectObject( dc, ob );
+    SelectObject( dc, GetStockObject( NULL_BRUSH ) );
+    if (!muted && vol > 0) Arc( dc, x0 + 4 * u, cy - 4 * u, x0 + 14 * u, cy + 4 * u, x0 + 9 * u, cy - 4 * u, x0 + 9 * u, cy + 4 * u );
+    if (!muted && vol > 50) Arc( dc, x0 + 3 * u, cy - 8 * u, x0 + 19 * u, cy + 8 * u, x0 + 9 * u, cy - 8 * u, x0 + 9 * u, cy + 8 * u );
+    if (muted)
+    {
+        MoveToEx( dc, x0 + 12 * u, cy - 4 * u, NULL ); LineTo( dc, x0 + 18 * u, cy + 4 * u );
+        MoveToEx( dc, x0 + 18 * u, cy - 4 * u, NULL ); LineTo( dc, x0 + 12 * u, cy + 4 * u );
+    }
+    SelectObject( dc, op );
+    DeleteObject( b );
+    DeleteObject( p );
+}
+
+static void sts_draw_battery( HDC dc, int cx, int cy, COLORREF fg, COLORREF dim, int pct, BOOL chg )
+{
+    int u = ui_scale( 1 ), w = 20 * u, h = 10 * u;
+    RECT body, fill, tip;
+    HBRUSH b;
+    COLORREF col = pct <= 15 && !chg ? RGB(220,70,70) : fg;
+
+    SetRect( &body, cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2 );
+    b = CreateSolidBrush( dim ); FrameRect( dc, &body, b ); DeleteObject( b );
+    SetRect( &tip, body.right, cy - 2 * u, body.right + 2 * u, cy + 2 * u );
+    b = CreateSolidBrush( dim ); FillRect( dc, &tip, b ); DeleteObject( b );
+    fill = body;
+    InflateRect( &fill, -2 * u, -2 * u );
+    fill.right = fill.left + (fill.right - fill.left) * max( 0, min( 100, pct ) ) / 100;
+    if (fill.right > fill.left) { b = CreateSolidBrush( col ); FillRect( dc, &fill, b ); DeleteObject( b ); }
+    if (chg)
+    {
+        POINT bolt[6] = { {2,-5},{-3,1},{0,1},{-2,5},{3,-1},{0,-1} };
+        HBRUSH bb2 = CreateSolidBrush( RGB(250,200,40) ), ob = SelectObject( dc, bb2 );
+        HPEN np = SelectObject( dc, GetStockObject( NULL_PEN ) );
+        int i;
+
+        for (i = 0; i < 6; i++) { bolt[i].x = cx + bolt[i].x * u; bolt[i].y = cy + bolt[i].y * u; }
+        Polygon( dc, bolt, 6 );
+        SelectObject( dc, np ); SelectObject( dc, ob ); DeleteObject( bb2 );
+    }
+}
+
+/* the three icons on the bar */
+static void sts_paint( HDC dc, COLORREF fg )
+{
+    COLORREF dim = ui_blend( fg, tb_base_color(), 62 );
+    int cy = (status_rc.top + status_rc.bottom) / 2, x = status_rc.left + ui_scale( 4 ), cw1 = ui_scale( 24 );
+    WCHAR t[16];
+    RECT tr;
+
+    sts_draw_wifi( dc, x + cw1 / 2, cy, fg, dim );
+    x += cw1;
+    sts_draw_speaker( dc, x + cw1 / 2, cy, fg, sts.muted, sts.volume );
+    x += cw1;
+    if (sts.battery >= 0)
+    {
+        sts_draw_battery( dc, x + ui_scale( 13 ), cy, fg, dim, sts.battery, sts.charging );
+        wsprintfW( t, L"%d%%", sts.battery );
+        SetRect( &tr, x + ui_scale( 26 ), status_rc.top, status_rc.right - ui_scale( 2 ), status_rc.bottom );
+        SelectObject( dc, font_small );
+        DrawTextW( dc, t, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX );
+        SelectObject( dc, font_ui );
+    }
+}
+
+static void qs_slider_rect( RECT *r )
+{
+    SetRect( r, ui_scale( 56 ), ui_scale( 124 ), ui_scale( 300 ), ui_scale( 148 ) );
+}
+
+static void qs_set_volume( int x )
+{
+    RECT r;
+
+    qs_slider_rect( &r );
+    ac_slider[1] = max( 0, min( 100, (x - r.left) * 100 / max( 1, r.right - r.left ) ));
+    sts.volume = ac_slider[1];
+    sts.muted = FALSE;
+    ac_apply_volume();
+    if (tray_wnd) invalidate_rect( &status_rc );
+    InvalidateRect( qs_wnd, NULL, FALSE );
+}
+
+static LRESULT CALLBACK qs_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    switch (msg)
+    {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint( hwnd, &ps );
+        RECT rc, r, tr;
+        HDC mem;
+        HBITMAP bmp, ob;
+        COLORREF base = tb_base_color(), fg = tb_text_color(), dim = ui_blend( fg, base, 60 ), track = ui_blend( base, fg, 18 );
+        WCHAR t[160];
+        HGDIOBJ of;
+        HBRUSH b;
+
+        GetClientRect( hwnd, &rc );
+        mem = CreateCompatibleDC( dc );
+        bmp = CreateCompatibleBitmap( dc, rc.right, rc.bottom );
+        ob = SelectObject( mem, bmp );
+        b = CreateSolidBrush( base ); FillRect( mem, &rc, b ); DeleteObject( b );
+        SetBkMode( mem, TRANSPARENT );
+        of = SelectObject( mem, font_ui );
+        SetTextColor( mem, fg );
+        /* network */
+        sts_draw_wifi( mem, ui_scale( 30 ), ui_scale( 30 ), fg, dim );
+        if (!sts.net) lstrcpyW( t, L"Not connected" );
+        else if (sts.net == 2) wsprintfW( t, L"Wi-Fi - connected (%d of 4 bars)", sts.bars );
+        else lstrcpyW( t, L"Internet - connected" );
+        SetRect( &tr, ui_scale( 56 ), ui_scale( 14 ), rc.right - ui_scale( 12 ), ui_scale( 46 ) );
+        DrawTextW( mem, t, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS );
+        /* battery */
+        sts_draw_battery( mem, ui_scale( 28 ), ui_scale( 78 ), fg, dim, sts.battery < 0 ? 100 : sts.battery, sts.charging );
+        if (sts.battery < 0) lstrcpyW( t, L"No battery" );
+        else wsprintfW( t, L"Battery %d%%%s", sts.battery, sts.charging ? L" - charging" : L"" );
+        SetRect( &tr, ui_scale( 56 ), ui_scale( 62 ), rc.right - ui_scale( 12 ), ui_scale( 94 ) );
+        DrawTextW( mem, t, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX );
+        /* volume */
+        sts_draw_speaker( mem, ui_scale( 28 ), ui_scale( 136 ), fg, sts.muted, sts.volume );
+        qs_slider_rect( &r );
+        {
+            RECT bar = r, fill;
+            int mid = (r.top + r.bottom) / 2;
+            COLORREF acc = tb_cfg.accent;
+
+            bar.top = mid - ui_scale( 2 ); bar.bottom = mid + ui_scale( 2 );
+            b = CreateSolidBrush( track ); FillRect( mem, &bar, b ); DeleteObject( b );
+            fill = bar; fill.right = bar.left + (bar.right - bar.left) * sts.volume / 100;
+            b = CreateSolidBrush( sts.muted ? dim : acc ); FillRect( mem, &fill, b ); DeleteObject( b );
+            {
+                HBRUSH kb = CreateSolidBrush( sts.muted ? dim : acc ), okb = SelectObject( mem, kb );
+                HPEN kp = SelectObject( mem, GetStockObject( NULL_PEN ) );
+                int kx = fill.right, kr = ui_scale( 7 );
+
+                Ellipse( mem, kx - kr, mid - kr, kx + kr + 1, mid + kr + 1 );
+                SelectObject( mem, kp ); SelectObject( mem, okb ); DeleteObject( kb );
+            }
+            wsprintfW( t, L"%d", sts.muted ? 0 : sts.volume );
+            SetRect( &tr, r.right + ui_scale( 4 ), r.top, rc.right, r.bottom );
+        }
+        SelectObject( mem, of );
+        BitBlt( dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY );
+        SelectObject( mem, ob ); DeleteObject( bmp ); DeleteDC( mem );
+        EndPaint( hwnd, &ps );
+        return 0;
+    }
+    case WM_LBUTTONDOWN:
+    {
+        RECT r, sp;
+        POINT pt = { (short)LOWORD( lp ), (short)HIWORD( lp ) };
+
+        qs_slider_rect( &r );
+        SetRect( &sp, 0, r.top - ui_scale( 8 ), r.left, r.bottom + ui_scale( 8 ) );
+        if (PtInRect( &sp, pt )) { sts.muted = !sts.muted; if (sts.muted) { int v = ac_slider[1]; ac_slider[1] = 0; ac_apply_volume(); ac_slider[1] = v; } else ac_apply_volume(); InvalidateRect( hwnd, NULL, FALSE ); if (tray_wnd) invalidate_rect( &status_rc ); return 0; }
+        InflateRect( &r, ui_scale( 10 ), ui_scale( 8 ) );
+        if (PtInRect( &r, pt )) { qs_drag = 1; SetCapture( hwnd ); qs_set_volume( pt.x ); }
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        if (qs_drag) qs_set_volume( (short)LOWORD( lp ) );
+        return 0;
+    case WM_LBUTTONUP:
+        if (qs_drag) { qs_drag = 0; ReleaseCapture(); }
+        return 0;
+    case WM_MOUSEWHEEL:
+        ac_slider[1] = max( 0, min( 100, ac_slider[1] + ((short)HIWORD( wp ) > 0 ? 5 : -5) ));
+        sts.volume = ac_slider[1]; sts.muted = FALSE; ac_apply_volume();
+        InvalidateRect( hwnd, NULL, FALSE ); if (tray_wnd) invalidate_rect( &status_rc );
+        return 0;
+    case WM_ACTIVATE:
+        if (LOWORD( wp ) == WA_INACTIVE) { ShowWindow( hwnd, SW_HIDE ); if (tray_wnd) invalidate_rect( &status_rc ); }
+        return 0;
+    case WM_DESTROY:
+        if (qs_wnd == hwnd) qs_wnd = NULL;
+        return 0;
+    }
+    return DefWindowProcW( hwnd, msg, wp, lp );
+}
+
+static void toggle_status_flyout(void)
+{
+    static BOOL reg;
+
+    if (!reg)
+    {
+        WNDCLASSEXW wc;
+
+        memset( &wc, 0, sizeof(wc) );
+        wc.cbSize = sizeof(wc); wc.lpfnWndProc = qs_proc; wc.hInstance = GetModuleHandleW( NULL );
+        wc.hCursor = LoadCursorW( NULL, (LPCWSTR)IDC_ARROW ); wc.lpszClassName = L"WineQuickStatus";
+        RegisterClassExW( &wc );
+        reg = TRUE;
+    }
+    if (qs_wnd && IsWindowVisible( qs_wnd )) { ShowWindow( qs_wnd, SW_HIDE ); invalidate_rect( &status_rc ); return; }
+    if (qs_wnd) DestroyWindow( qs_wnd );
+    sts_poll();
+    qs_wnd = CreateWindowExW( WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"WineQuickStatus", NULL, WS_POPUP | WS_BORDER, 0, 0, ui_scale( 316 ), ui_scale( 168 ), NULL, NULL, GetModuleHandleW( NULL ), NULL );
+    if (!qs_wnd) return;
+    position_flyout( qs_wnd, &status_rc );
+    ShowWindow( qs_wnd, SW_SHOW );
+    SetForegroundWindow( qs_wnd );
+    invalidate_rect( &status_rc );
+}
+
 static void toggle_action_center(void)
 {
     struct ac_layout L;
@@ -3507,6 +3867,7 @@ static void on_click( const struct hit *h )
     case HIT_APP:   click_app( h->app->hwnd ); break;
     case HIT_CLOCK: toggle_calendar(); break;
     case HIT_NOTIF: toggle_action_center(); break;
+    case HIT_STATUS: toggle_status_flyout(); break;
     case HIT_DESK:  toggle_show_desktop(); break;
     }
 }
@@ -3934,6 +4295,9 @@ static void behind_poll(void)
 
 void taskbar_sync(void)
 {
+    static DWORD last_sts;
+
+    if (!last_sts || GetTickCount() - last_sts > 5000) { last_sts = GetTickCount() | 1; sts_poll(); }
     struct app_item *app, *next;
     static WCHAR last_clock[160];
     HWND fg;

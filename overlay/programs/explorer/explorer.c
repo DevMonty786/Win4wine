@@ -1297,6 +1297,12 @@ static HINSTANCE fm_inst;
 static HFONT font_ui, font_small, font_bold;
 static HIMAGELIST img_small, img_large;
 
+static BOOL tree_just_sel;
+static void apply_view( void );
+static void style_buttons( HWND parent );
+static void fa_ui_init( void );
+static int fa_special_folder_icon( const WCHAR *name );
+static WCHAR cs_pre_target[MAX_PATH];
 static WCHAR cur_path[MAX_PATH];                   /* "" = This PC */
 static WCHAR history[MAX_HIST][MAX_PATH];
 static int hist_count, hist_pos;
@@ -1320,6 +1326,7 @@ static BOOL show_nav = TRUE, show_details = TRUE, show_hidden, show_ext = TRUE, 
 static int  nav_w = 230, details_w = 270;
 static BOOL zebra, show_preview = TRUE;
 static int  fm_xfer_policy;            /* 0 ask, 1 replace, 2 keep both, 3 skip  (Options > Transfers) */
+static BOOL fm_drag_on;                /* drag and drop of files (off by default) */
 static BOOL fm_xfer_confirm;           /* ask before copying / moving */
 static BOOL fm_dblclick_up = TRUE;     /* double-click on empty space = up one folder */
 static void kind_icon_key( const WCHAR *name, BOOL dir, WCHAR *key, int len );
@@ -1366,21 +1373,95 @@ static BOOL fa_view_keep;
 static BOOL fa_view_item_open( const WCHAR *name );
 static void fa_nav_open( int cmd );
 static void nav_icons_apply( void );
-static BOOL fm_get_open_file( OPENFILENAMEW *ofn )
-{
-    BOOL (WINAPI *pfn)( LPOPENFILENAMEW );
-    HMODULE lib = LoadLibraryW( L"comdlg32.dll" );
-    BOOL ok;
-
-    if (!lib) return FALSE;
-    pfn = (void *)GetProcAddress( lib, "GetOpenFileNameW" );
-    ok = pfn ? pfn( ofn ) : FALSE;
-    FreeLibrary( lib );
-    return ok;
-}
+static BOOL fm_pick( HWND owner, int mode, const WCHAR *title, const WCHAR *filter, const WCHAR *start, WCHAR *out, int cap );
 static void modal_dispatch( HWND wnd, MSG *m );
 static void search_ext_menu( void );
 static void search_hist_menu( void );
+/* Windows 10 flat push button: grey face, blue hover / pressed, accent border on the default button */
+static LRESULT CALLBACK flat_subproc( HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref )
+{
+    switch (m)
+    {
+    case WM_ERASEBKGND: return 1;
+    case WM_MOUSEMOVE:
+        if (!GetPropW( h, L"fl_hot" ))
+        {
+            TRACKMOUSEEVENT te = { sizeof(te), TME_LEAVE, h, 0 };
+
+            SetPropW( h, L"fl_hot", (HANDLE)1 );
+            TrackMouseEvent( &te );
+            InvalidateRect( h, NULL, FALSE );
+        }
+        break;
+    case WM_MOUSELEAVE:
+        RemovePropW( h, L"fl_hot" );
+        InvalidateRect( h, NULL, FALSE );
+        break;
+    case WM_NCDESTROY:
+        RemovePropW( h, L"fl_hot" );
+        RemoveWindowSubclass( h, flat_subproc, id );
+        break;
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint( h, &ps );
+        RECT rc, fr;
+        WCHAR txt[120];
+        BOOL dark = (GetRValue( thm.bg ) + GetGValue( thm.bg ) + GetBValue( thm.bg )) < 384;
+        BOOL hot = GetPropW( h, L"fl_hot" ) != NULL, dis = !IsWindowEnabled( h );
+        LRESULT st = SendMessageW( h, BM_GETSTATE, 0, 0 );
+        BOOL down = (st & BST_PUSHED) != 0, def = (GetWindowLongW( h, GWL_STYLE ) & BS_TYPEMASK) == BS_DEFPUSHBUTTON;
+        COLORREF face = dark ? RGB(51,51,51) : RGB(225,225,225), edge = dark ? RGB(90,90,90) : RGB(173,173,173);
+        HBRUSH b;
+        HPEN pn;
+        HGDIOBJ ob, op;
+
+        if (hot && !dis) { face = dark ? RGB(66,66,66) : RGB(229,241,251); edge = thm.accent; }
+        if (down && !dis) { face = dark ? RGB(40,40,40) : RGB(204,228,247); edge = thm.accent; }
+        if (def && !hot && !down && !dis) edge = thm.accent;
+        GetClientRect( h, &rc );
+        b = CreateSolidBrush( thm.bg ); FillRect( dc, &rc, b ); DeleteObject( b );
+        b = CreateSolidBrush( face ); pn = CreatePen( PS_SOLID, def || hot || down ? 2 : 1, edge );
+        ob = SelectObject( dc, b ); op = SelectObject( dc, pn );
+        fr = rc;
+        InflateRect( &fr, -1, -1 );
+        Rectangle( dc, fr.left, fr.top, fr.right, fr.bottom );
+        SelectObject( dc, ob ); SelectObject( dc, op ); DeleteObject( b ); DeleteObject( pn );
+        GetWindowTextW( h, txt, ARRAY_SIZE(txt) );
+        SetBkMode( dc, TRANSPARENT );
+        SetTextColor( dc, dis ? RGB(140,140,140) : thm.text );
+        SelectObject( dc, font_ui );
+        if (down) OffsetRect( &rc, 0, 1 );
+        DrawTextW( dc, txt, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS );
+        if ((st & BST_FOCUS) && !dis) { fr = rc; InflateRect( &fr, -S( 4 ), -S( 4 ) ); DrawFocusRect( dc, &fr ); }
+        EndPaint( h, &ps );
+        return 0;
+    }
+    case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_KEYDOWN: case WM_KEYUP: case WM_SETFOCUS: case WM_KILLFOCUS: case BM_SETSTYLE: case WM_ENABLE:
+    {
+        LRESULT r = DefSubclassProc( h, m, wp, lp );
+
+        InvalidateRect( h, NULL, FALSE );
+        return r;
+    }
+    }
+    return DefSubclassProc( h, m, wp, lp );
+}
+
+static BOOL CALLBACK flat_enum( HWND c, LPARAM lp )
+{
+    WCHAR cls[16];
+    LONG st = GetWindowLongW( c, GWL_STYLE ) & BS_TYPEMASK;
+
+    (void)lp;
+    if (GetParent( c ) == (HWND)lp && GetClassNameW( c, cls, ARRAY_SIZE(cls) ) && !lstrcmpiW( cls, L"BUTTON" ) &&
+        (st == BS_PUSHBUTTON || st == BS_DEFPUSHBUTTON))
+        SetWindowSubclass( c, flat_subproc, 9, 0 );
+    return TRUE;
+}
+
+static void style_buttons( HWND parent ) { EnumChildWindows( parent, flat_enum, (LPARAM)parent ); }
+
 static void make_toggle( HWND btn );
 static HICON file_icon_real( const WCHAR *path, BOOL large );
 static void lnk_target( const WCHAR *lnk, WCHAR *out, int len );
@@ -1459,6 +1540,7 @@ static void load_prefs( void )
     zebra          = reg_get( L"Zebra", 0 ) != 0;
     fm_xfer_policy = min( 3, (int)reg_get( L"XferPolicy", 0 ) );
     fm_xfer_confirm = reg_get( L"XferConfirm", 0 ) != 0;
+    fm_drag_on = reg_get( L"DragDrop", 0 ) != 0;
     fm_dblclick_up = reg_get( L"DblClickUp", 1 ) != 0;
     show_preview   = reg_get( L"Preview", 1 ) != 0;
     theme_accent   = (int)reg_get( L"Accent", 0 );
@@ -1480,6 +1562,7 @@ static void save_prefs( void )
     reg_set( L"Zebra", zebra );
     reg_set( L"XferPolicy", fm_xfer_policy );
     reg_set( L"XferConfirm", fm_xfer_confirm );
+    reg_set( L"DragDrop", fm_drag_on );
     reg_set( L"DblClickUp", fm_dblclick_up );
     reg_set( L"Preview", show_preview );
     reg_set( L"Accent", theme_accent );
@@ -2877,7 +2960,31 @@ static void load_drives( void )
     DWORD mask = GetLogicalDrives();
     UINT old_mode = SetErrorMode( SEM_FAILCRITICALERRORS );
     int i;
+    static const struct { int csidl; const WCHAR *name; } pcf[] = {
+        { CSIDL_DESKTOPDIRECTORY, L"Desktop" }, { CSIDL_PERSONAL, L"Documents" }, { -1, L"Downloads" },
+        { CSIDL_MYMUSIC, L"Music" }, { CSIDL_MYPICTURES, L"Pictures" }, { CSIDL_MYVIDEO, L"Videos" } };
 
+    /* Windows 10 "This PC": the six user folders first, then the drives */
+    for (i = 0; i < (int)ARRAY_SIZE(pcf); i++)
+    {
+        WCHAR fp[MAX_PATH];
+        struct item *fi;
+
+        fp[0] = 0;
+        if (pcf[i].csidl < 0)
+        {
+            if (SUCCEEDED( SHGetFolderPathW( NULL, CSIDL_PERSONAL, NULL, 0, fp ) ) && fp[0]) { PathRemoveFileSpecW( fp ); PathAppendW( fp, L"Downloads" ); }
+        }
+        else SHGetFolderPathW( NULL, pcf[i].csidl, NULL, 0, fp );
+        if (!fp[0] || GetFileAttributesW( fp ) == INVALID_FILE_ATTRIBUTES) continue;
+        if (!(fi = add_item())) break;
+        fi->is_drive = TRUE;
+        fi->size = 1;                       /* marks a user folder (not a drive) */
+        fi->attr = FILE_ATTRIBUTE_DIRECTORY;
+        lstrcpyW( fi->name, fp );
+        lstrcpyW( fi->label, pcf[i].name );
+        fi->icon = fa_icons ? fa_special_folder_icon( pcf[i].name ) : -1;
+    }
     for (i = 0; i < 26; i++)
     {
         WCHAR root[4] = { 'A' + i, ':', '\\', 0 }, vol[64];
@@ -2994,10 +3101,23 @@ static void search_tree( const WCHAR *base, const WCHAR *rel, int depth )
     FindClose( h );
 }
 
+/* 0 = "+ New backup / + New rule", 1 = History (always first in the FileAngel lists), 2 = anything else */
+static int fa_head_rank( const struct item *it )
+{
+    if (!fa_view_ext[0] || lstrcmpiW( cur_path, fa_view_dir )) return 2;
+    if (!lstrcmpW( it->name, L"+  New backup" ) || !lstrcmpW( it->name, L"+  New rule" )) return 0;
+    if (!lstrcmpW( it->name, L"History" )) return 1;
+    return 2;
+}
+
 static int compare_items( const void *pa, const void *pb )
 {
     const struct item *a = &items[*(const int *)pa], *b = &items[*(const int *)pb];
-    int r = 0;
+    int r = 0, ra = fa_head_rank( a ), rb = fa_head_rank( b );
+
+    if (ra != rb) return ra - rb;
+    if (a->is_drive && b->is_drive && (a->size == 1) != (b->size == 1)) return b->size == 1 ? 1 : -1;
+    if (a->is_drive && b->is_drive && a->size == 1) return (int)(a - b);
 
     if (!a->is_drive && ((a->attr ^ b->attr) & FILE_ATTRIBUTE_DIRECTORY))
         return (a->attr & FILE_ATTRIBUTE_DIRECTORY) ? -1 : 1;
@@ -3046,8 +3166,15 @@ static void rebuild_order( void )
     for (i = 0; i < n_items; i++)
         if (in_search_results || !cur_path[0] || name_matches( items[i].name )) order[n_order++] = i;
     if (n_order > 1) qsort( order, n_order, sizeof(int), compare_items );
-    SendMessageW( list_wnd, LVM_SETITEMCOUNT, n_order, LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL );
+    SendMessageW( list_wnd, LVM_SETITEMCOUNT, n_order, 0 );
+    if (SendMessageW( list_wnd, LVM_GETVIEW, 0, 0 ) != LV_VIEW_DETAILS)
+    {
+        /* icon / tile / small-icon views keep the old layout of an owner-data list: arrange again */
+        SendMessageW( list_wnd, LVM_ARRANGE, LVA_DEFAULT, 0 );
+        if (n_order) SendMessageW( list_wnd, LVM_ENSUREVISIBLE, 0, FALSE );
+    }
     InvalidateRect( list_wnd, NULL, TRUE );
+    UpdateWindow( list_wnd );
     set_sort_arrow();
     update_selection_info();
 }
@@ -3074,6 +3201,12 @@ static void set_columns( void )
         col.fmt = i == 3 || (i >= 2 && !cur_path[0] && !in_search_results) ? LVCFMT_RIGHT : LVCFMT_LEFT;
         SendMessageW( list_wnd, LVM_INSERTCOLUMNW, i, (LPARAM)&col );
     }
+    {
+        static int last_pc = -1;
+        int pc = !cur_path[0] && !in_search_results;
+
+        if (pc != last_pc) { last_pc = pc; apply_view(); }
+    }
 }
 
 static void apply_view( void )
@@ -3087,6 +3220,7 @@ static void apply_view( void )
     case FMV_LIST: view = LV_VIEW_LIST; break;
     case FMV_TILES: view = LV_VIEW_TILE; break;
     }
+    if (!cur_path[0] && !in_search_results) view = LV_VIEW_TILE;      /* This PC always looks like Windows 10 */
     SendMessageW( list_wnd, LVM_SETVIEW, view, 0 );
     if (view == LV_VIEW_TILE)
     {
@@ -3096,7 +3230,7 @@ static void apply_view( void )
         tv.cbSize = sizeof(tv);
         tv.dwMask = LVTVIF_FIXEDSIZE;
         tv.dwFlags = LVTVIF_FIXEDSIZE;
-        tv.sizeTile.cx = S(250); tv.sizeTile.cy = S(54);
+        tv.sizeTile.cx = !cur_path[0] && !in_search_results ? S(290) : S(250); tv.sizeTile.cy = !cur_path[0] && !in_search_results ? S(66) : S(54);
         tv.cLines = 2;
         SendMessageW( list_wnd, LVM_SETTILEVIEWINFO, 0, (LPARAM)&tv );
     }
@@ -3466,7 +3600,7 @@ static int item_icon( int idx )
 
             if (oi >= 0) { it->icon = oi; return oi; }
         }
-        if (it->is_drive && fa_icons)
+        if (it->is_drive && it->size != 1 && fa_icons)
         {
             int di = fa_drive_icon( it->name );
 
@@ -4170,7 +4304,7 @@ static void init_tree( void )
     fill_quick_access();
     fill_recent();
     fill_computer();
-    fill_pc_folders();
+    (void)fill_pc_folders;
     fill_pc_drives();
     SendMessageW( tree_wnd, TVM_EXPAND, TVE_EXPAND, (LPARAM)tn_pc );
     nav_sort();
@@ -4499,8 +4633,9 @@ struct xfer
     ULONGLONG last_chunk;
     WCHAR title[24], item[MAX_PATH];
     DWORD last_paint;
+    struct fmjob *job;
+    BOOL self_err;
 };
-static struct xfer *xf_cur;
 
 static void xf_pump( void )
 {
@@ -4513,103 +4648,229 @@ static void xf_pump( void )
     }
 }
 
-static LRESULT CALLBACK xf_progress_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+/* ---- background jobs: every copy / move / compress / extract / backup / restore runs in its own thread;
+ *      a notification panel (bottom right) shows each job with its percentage and a cancel button ---- */
+#define WM_FM_JOBDONE (WM_APP + 71)
+#define WM_FM_JOBASK  (WM_APP + 72)
+#define MAX_JOBS 12
+
+struct fmjob
+{
+    volatile BOOL used, finished, cancel;
+    WCHAR title[64], item[MAX_PATH];
+    volatile ULONGLONG total, done;
+    DWORD end_tick;
+};
+static struct fmjob fm_jobs[MAX_JOBS];
+static HWND jobs_wnd;
+static DWORD ui_tid;
+
+static struct fmjob *job_new( const WCHAR *title )
+{
+    int i;
+
+    if (!ui_tid) ui_tid = GetCurrentThreadId();
+    for (i = 0; i < MAX_JOBS; i++)
+        if (!fm_jobs[i].used)
+        {
+            memset( &fm_jobs[i], 0, sizeof(fm_jobs[i]) );
+            lstrcpynW( fm_jobs[i].title, title, ARRAY_SIZE(fm_jobs[i].title) );
+            fm_jobs[i].used = TRUE;
+            return &fm_jobs[i];
+        }
+    return NULL;
+}
+
+static void job_end( struct fmjob *j )
+{
+    if (!j) return;
+    j->done = j->total;
+    j->end_tick = GetTickCount();
+    j->finished = TRUE;
+}
+
+static void job_panel_layout( void )
+{
+    RECT mr, wa;
+    int i, n = 0, w = S( 360 ), rh = S( 78 ), h;
+
+    if (!jobs_wnd) return;
+    for (i = 0; i < MAX_JOBS; i++) if (fm_jobs[i].used) n++;
+    if (!n) { ShowWindow( jobs_wnd, SW_HIDE ); return; }
+    h = n * rh + S( 8 );
+    GetWindowRect( main_wnd, &mr );
+    SystemParametersInfoW( SPI_GETWORKAREA, 0, &wa, 0 );
+    if (mr.right > wa.right) mr.right = wa.right;
+    if (mr.bottom > wa.bottom) mr.bottom = wa.bottom;
+    SetWindowPos( jobs_wnd, HWND_TOPMOST, mr.right - w - S( 16 ), mr.bottom - h - S( 40 ), w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW );
+    InvalidateRect( jobs_wnd, NULL, FALSE );
+}
+
+static void job_round( HDC dc, RECT *r, COLORREF fill, int rad )
+{
+    HBRUSH b = CreateSolidBrush( fill );
+    HPEN p = CreatePen( PS_SOLID, 1, fill );
+    HGDIOBJ ob = SelectObject( dc, b ), op = SelectObject( dc, p );
+
+    RoundRect( dc, r->left, r->top, r->right, r->bottom, rad, rad );
+    SelectObject( dc, ob ); SelectObject( dc, op );
+    DeleteObject( b ); DeleteObject( p );
+}
+
+static LRESULT CALLBACK jobs_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 {
     switch (msg)
     {
+    case WM_ERASEBKGND: return 1;
     case WM_PAINT:
     {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint( hwnd, &ps );
-        RECT rc, bar, fill;
-        WCHAR txt[64];
-        int pct = xf_cur && xf_cur->total ? (int)(xf_cur->done * 100 / xf_cur->total) : 0;
-        HBRUSH b;
+        RECT rc, card, bar, fill, tx;
+        int i, row = 0, rh = S( 78 );
+        BOOL dark = (GetRValue( thm.bg ) + GetGValue( thm.bg ) + GetBValue( thm.bg )) < 384;
+        HBRUSH bg = CreateSolidBrush( thm.bg );
 
         GetClientRect( hwnd, &rc );
-        b = CreateSolidBrush( thm.bg ); FillRect( dc, &rc, b ); DeleteObject( b );
+        FillRect( dc, &rc, bg ); DeleteObject( bg );
         SetBkMode( dc, TRANSPARENT );
-        SetTextColor( dc, thm.accent );
-        SelectObject( dc, font_bold );
-        SetRect( &bar, S( 16 ), S( 12 ), rc.right - S( 16 ), S( 34 ));
-        DrawTextW( dc, xf_cur ? xf_cur->title : L"", -1, &bar, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX );
-        SetTextColor( dc, thm.text );
-        SelectObject( dc, font_ui );
-        SetRect( &bar, S( 16 ), S( 38 ), rc.right - S( 16 ), S( 58 ));
-        DrawTextW( dc, xf_cur ? xf_cur->item : L"", -1, &bar, DT_LEFT | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX );
-        SetRect( &bar, S( 16 ), S( 66 ), rc.right - S( 16 ), S( 82 ));
-        b = CreateSolidBrush( thm.split ); FillRect( dc, &bar, b ); DeleteObject( b );
-        fill = bar; fill.right = bar.left + (bar.right - bar.left) * pct / 100;
-        b = CreateSolidBrush( thm.accent ); FillRect( dc, &fill, b ); DeleteObject( b );
-        wsprintfW( txt, L"%d %%", pct );
-        SetRect( &bar, S( 16 ), S( 88 ), S( 200 ), S( 108 ));
-        DrawTextW( dc, txt, -1, &bar, DT_LEFT | DT_SINGLELINE );
+        for (i = 0; i < MAX_JOBS; i++)
+        {
+            struct fmjob *j = &fm_jobs[i];
+            int pct;
+            WCHAR t[24];
+
+            if (!j->used) continue;
+            pct = j->total ? (int)(j->done * 100 / j->total) : 0;
+            if (pct > 100) pct = 100;
+            if (j->finished) pct = 100;
+            card.left = S( 6 ); card.right = rc.right - S( 6 ); card.top = S( 4 ) + row * rh; card.bottom = card.top + rh - S( 6 );
+            job_round( dc, &card, dark ? RGB(48,48,48) : RGB(243,243,243), S( 8 ) );
+            SelectObject( dc, font_bold );
+            SetTextColor( dc, thm.text );
+            SetRect( &tx, card.left + S( 12 ), card.top + S( 8 ), card.right - S( 90 ), card.top + S( 28 ) );
+            DrawTextW( dc, j->title, -1, &tx, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX );
+            wsprintfW( t, j->finished ? L"Done" : L"%d %%", pct );
+            SetRect( &tx, card.right - S( 90 ), card.top + S( 8 ), card.right - S( 34 ), card.top + S( 28 ) );
+            DrawTextW( dc, t, -1, &tx, DT_RIGHT | DT_SINGLELINE );
+            SelectObject( dc, font_ui );
+            SetTextColor( dc, dark ? RGB(180,180,180) : RGB(100,100,100) );
+            SetRect( &tx, card.left + S( 12 ), card.top + S( 28 ), card.right - S( 12 ), card.top + S( 46 ) );
+            DrawTextW( dc, j->item, -1, &tx, DT_LEFT | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX );
+            bar.left = card.left + S( 12 ); bar.right = card.right - S( 12 ); bar.top = card.bottom - S( 14 ); bar.bottom = bar.top + S( 5 );
+            job_round( dc, &bar, dark ? RGB(80,80,80) : RGB(215,215,215), S( 5 ) );
+            fill = bar; fill.right = bar.left + (bar.right - bar.left) * pct / 100;
+            if (fill.right - fill.left > S( 4 )) job_round( dc, &fill, thm.accent, S( 5 ) );
+            if (!j->finished)
+            {
+                SetTextColor( dc, thm.text );
+                SetRect( &tx, card.right - S( 30 ), card.top + S( 6 ), card.right - S( 8 ), card.top + S( 28 ) );
+                DrawTextW( dc, L"\x2715", -1, &tx, DT_CENTER | DT_SINGLELINE );
+            }
+            row++;
+        }
         EndPaint( hwnd, &ps );
         return 0;
     }
-    case WM_ERASEBKGND: return 1;
-    case WM_COMMAND:
-        if (LOWORD( wp ) == 1 && xf_cur) xf_cur->cancel = TRUE;
+    case WM_LBUTTONUP:
+    {
+        int i, row = 0, rh = S( 78 );
+        POINT pt = { (short)LOWORD( lp ), (short)HIWORD( lp ) };
+        RECT rc;
+
+        GetClientRect( hwnd, &rc );
+        for (i = 0; i < MAX_JOBS; i++)
+        {
+            if (!fm_jobs[i].used) continue;
+            if (!fm_jobs[i].finished && pt.x > rc.right - S( 40 ) && pt.y >= S( 4 ) + row * rh && pt.y < S( 4 ) + row * rh + S( 32 ))
+                fm_jobs[i].cancel = TRUE;
+            row++;
+        }
         return 0;
-    case WM_CLOSE:
-        if (xf_cur) xf_cur->cancel = TRUE;
+    }
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_TIMER:
+    {
+        int i;
+        BOOL any = FALSE;
+        DWORD now = GetTickCount();
+
+        for (i = 0; i < MAX_JOBS; i++)
+        {
+            if (!fm_jobs[i].used) continue;
+            if (fm_jobs[i].finished && now - fm_jobs[i].end_tick > 2500) { fm_jobs[i].used = FALSE; any = TRUE; }
+        }
+        if (any) job_panel_layout(); else InvalidateRect( hwnd, NULL, FALSE );
         return 0;
+    }
     }
     return DefWindowProcW( hwnd, msg, wp, lp );
 }
 
-static void xf_open( struct xfer *x, const WCHAR *title )
+static void job_panel_show( void )
 {
     static BOOL reg;
-    RECT mr;
-    int w = S( 420 ), h = S( 170 );
 
     if (!reg)
     {
         WNDCLASSEXW wc;
+
         memset( &wc, 0, sizeof(wc) );
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = xf_progress_proc;
-        wc.hInstance = GetModuleHandleW( NULL );
-        wc.hCursor = LoadCursorW( NULL, (LPCWSTR)IDC_ARROW );
-        wc.lpszClassName = L"WineFmProgress";
+        wc.cbSize = sizeof(wc); wc.lpfnWndProc = jobs_proc; wc.hInstance = GetModuleHandleW( NULL );
+        wc.hCursor = LoadCursorW( NULL, (LPCWSTR)IDC_ARROW ); wc.lpszClassName = L"WineFmJobs";
         RegisterClassExW( &wc );
         reg = TRUE;
     }
-    lstrcpynW( x->title, title, ARRAY_SIZE(x->title) );
-    GetWindowRect( main_wnd, &mr );
-    xf_cur = x;
-    x->wnd = CreateWindowExW( WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"WineFmProgress", title, WS_POPUP | WS_CAPTION | WS_VISIBLE,
-                              (mr.left + mr.right - w) / 2, (mr.top + mr.bottom - h) / 2, w, h, main_wnd, NULL,
-                              GetModuleHandleW( NULL ), NULL );
-    if (x->wnd)
+    fa_ui_init();
+    if (!jobs_wnd || !IsWindow( jobs_wnd ))
     {
-        x->bar_cancel = CreateWindowExW( 0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                         w - S( 110 ) - S( 16 ), S( 96 ), S( 96 ), S( 28 ), x->wnd, (HMENU)1,
-                                         GetModuleHandleW( NULL ), NULL );
-        SendMessageW( x->bar_cancel, WM_SETFONT, (WPARAM)font_ui, TRUE );
+        jobs_wnd = CreateWindowExW( WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"WineFmJobs", L"", WS_POPUP | WS_BORDER,
+                                    0, 0, S( 360 ), S( 90 ), main_wnd, NULL, GetModuleHandleW( NULL ), NULL );
+        if (jobs_wnd) SetTimer( jobs_wnd, 1, 150, NULL );
     }
-    xf_pump();
+    job_panel_layout();
 }
 
-static void xf_close( struct xfer *x )
+static BOOL job_busy( void )
 {
-    if (x->wnd) DestroyWindow( x->wnd );
-    x->wnd = NULL;
-    xf_cur = NULL;
+    int i;
+
+    for (i = 0; i < MAX_JOBS; i++) if (fm_jobs[i].used && !fm_jobs[i].finished) return TRUE;
+    return FALSE;
+}
+
+/* waits for a worker thread; the window keeps working meanwhile, so other jobs can be started */
+static void job_wait( HANDLE th, struct fmjob *j )
+{
+    BOOL quit = FALSE;
+
+    while (WaitForSingleObject( th, 0 ) == WAIT_TIMEOUT)
+    {
+        if (!quit)
+        {
+            MSG m;
+
+            MsgWaitForMultipleObjects( 1, &th, FALSE, 40, QS_ALLINPUT );
+            while (PeekMessageW( &m, NULL, 0, 0, PM_REMOVE ))
+            {
+                if (m.message == WM_QUIT) { PostQuitMessage( (int)m.wParam ); quit = TRUE; if (j) j->cancel = TRUE; break; }
+                TranslateMessage( &m );
+                DispatchMessageW( &m );
+            }
+        }
+        else Sleep( 20 );
+    }
 }
 
 static void xf_tick( struct xfer *x, const WCHAR *item )
 {
-    DWORD now = GetTickCount();
-
     if (item) lstrcpynW( x->item, item, MAX_PATH );
-    if (x->wnd && now - x->last_paint > 60)
+    if (x->job)
     {
-        x->last_paint = now;
-        InvalidateRect( x->wnd, NULL, FALSE );
-        UpdateWindow( x->wnd );
-        xf_pump();
+        if (item && item[0]) lstrcpynW( x->job->item, item, MAX_PATH );
+        x->job->total = x->total;
+        x->job->done = x->done;
+        if (x->job->cancel) x->cancel = TRUE;
     }
 }
 
@@ -4766,6 +5027,7 @@ static int xf_ask_conflict( struct xfer *x, const WCHAR *src, const WCHAR *dst, 
         SendMessageW( a.chk, WM_SETFONT, (WPARAM)font_ui, TRUE );
         make_toggle( a.chk );
     }
+    style_buttons( w );
     ShowWindow( w, SW_SHOW );
     EnableWindow( main_wnd, FALSE );
     if (x->wnd) EnableWindow( x->wnd, FALSE );
@@ -4780,6 +5042,25 @@ static int xf_ask_conflict( struct xfer *x, const WCHAR *src, const WCHAR *dst, 
     DestroyWindow( w );
     if (a.all && a.result != 4) x->policy = a.result;
     return a.result ? a.result : 4;
+}
+
+struct xf_askcall { struct xfer *x; const WCHAR *src, *dst; int remaining, result; };
+static volatile LONG xf_ask_lock;
+
+/* the conflict window belongs to the UI thread; workers ask it and wait (one question at a time) */
+static int xf_ask_marshal( struct xfer *x, const WCHAR *src, const WCHAR *dst, int remaining )
+{
+    struct xf_askcall c;
+    int r;
+
+    if (GetCurrentThreadId() == ui_tid) return xf_ask_conflict( x, src, dst, remaining );
+    while (InterlockedCompareExchange( &xf_ask_lock, 1, 0 )) { Sleep( 40 ); if (x->cancel) return 4; }
+    if (x->policy) { InterlockedExchange( &xf_ask_lock, 0 ); return x->policy; }
+    c.x = x; c.src = src; c.dst = dst; c.remaining = remaining; c.result = 4;
+    SendMessageW( main_wnd, WM_FM_JOBASK, 0, (LPARAM)&c );
+    r = c.result;
+    InterlockedExchange( &xf_ask_lock, 0 );
+    return r;
 }
 
 static DWORD CALLBACK xf_copy_cb( LARGE_INTEGER total, LARGE_INTEGER xferred, LARGE_INTEGER ssize, LARGE_INTEGER sxfer,
@@ -4883,7 +5164,7 @@ static BOOL xf_one( struct xfer *x, const WCHAR *src, const WCHAR *dst, int rema
         const WCHAR *ext;
 
         if (!lstrcmpiW( src, dst )) pol = 2;                 /* same file: always keep both */
-        else if (!pol) pol = xf_ask_conflict( x, src, dst, remaining );
+        else if (!pol) pol = xf_ask_marshal( x, src, dst, remaining );
         if (pol == 4) { x->cancel = TRUE; return FALSE; }
         if (pol == 3) { x->done += xf_tree_size( src ); return TRUE; }
         if (pol == 2)
@@ -4912,67 +5193,130 @@ static BOOL xf_one( struct xfer *x, const WCHAR *src, const WCHAR *dst, int rema
     return TRUE;
 }
 
-/* list: double-NUL separated sources.  Returns TRUE when everything was done. */
-static BOOL fm_transfer( BOOL move, const WCHAR *list, const WCHAR *dest_dir )
+/* list: double-NUL separated sources.  The work runs in its own thread (several transfers can run at once). */
+struct xjob
 {
     struct xfer x;
+    struct fmjob *job;
+    WCHAR *list;
+    WCHAR dest[MAX_PATH];
+    BOOL move, clean, clear_clip, ok;
+    HANDLE th;
+};
+
+static DWORD WINAPI xf_worker( LPVOID arg )
+{
+    struct xjob *xj = arg;
+    struct xfer *x = &xj->x;
     const WCHAR *p;
     int n = 0, left;
     BOOL ok = TRUE;
 
-    memset( &x, 0, sizeof(x) );
-    x.move = move;
-    x.policy = fm_xfer_policy;
-    for (p = list; *p; p += lstrlenW( p ) + 1) { n++; x.total += xf_tree_size( p ); }
-    if (!n) return FALSE;
-    if (!x.total) x.total = 1;
-    if (fm_xfer_confirm)
-    {
-        WCHAR msg[MAX_PATH + 100];
-        wsprintfW( msg, L"%s %d item(s) to\n%s ?", move ? L"Move" : L"Copy", n, dest_dir );
-        if (MessageBoxW( main_wnd, msg, move ? L"Move" : L"Copy", MB_YESNO | MB_ICONQUESTION ) != IDYES) return FALSE;
-    }
-    xf_open( &x, move ? L"Moving" : L"Copying" );
+    for (p = xj->list; *p; p += lstrlenW( p ) + 1) { n++; x->total += xf_tree_size( p ); }
+    if (!x->total) x->total = 1;
+    xf_tick( x, L"" );
     left = n;
-    for (p = list; *p && !x.cancel; p += lstrlenW( p ) + 1, left--)
+    for (p = xj->list; *p && !x->cancel; p += lstrlenW( p ) + 1, left--)
     {
         WCHAR dst[MAX_PATH], par[MAX_PATH];
 
+        if (xj->job->cancel) { x->cancel = TRUE; break; }
         lstrcpynW( par, p, MAX_PATH );
         PathRemoveFileSpecW( par );
-        path_join( dst, dest_dir, PathFindFileNameW( p ));
-        if (!lstrcmpiW( par, dest_dir ))                 /* same folder */
+        path_join( dst, xj->dest, PathFindFileNameW( p ));
+        if (!lstrcmpiW( par, xj->dest ))                 /* same folder */
         {
-            if (move) continue;                           /* moving onto itself: nothing to do */
+            if (xj->move) continue;                        /* moving onto itself: nothing to do */
             {   /* copy in place: "name (2).ext" */
                 WCHAR base[MAX_PATH], e[MAX_PATH], uniq[MAX_PATH];
                 lstrcpynW( base, PathFindFileNameW( p ), MAX_PATH );
                 lstrcpyW( e, PathFindExtensionW( base ));
                 if (!(GetFileAttributesW( p ) & FILE_ATTRIBUTE_DIRECTORY)) *PathFindExtensionW( base ) = 0; else e[0] = 0;
-                unique_name( dest_dir, base, e, uniq );
-                path_join( dst, dest_dir, uniq );
+                unique_name( xj->dest, base, e, uniq );
+                path_join( dst, xj->dest, uniq );
             }
         }
         else if (GetFileAttributesW( p ) & FILE_ATTRIBUTE_DIRECTORY)
         {
             /* a folder copied into itself would never finish */
             size_t l = lstrlenW( p );
-            if (!StrCmpNIW( dest_dir, p, (int)l ) && (dest_dir[l] == '\\' || !dest_dir[l]))
-            { MessageBoxW( main_wnd, L"A folder cannot be copied or moved into itself.", L"File Explorer", MB_OK | MB_ICONWARNING ); ok = FALSE; continue; }
+            if (!StrCmpNIW( xj->dest, p, (int)l ) && (xj->dest[l] == '\\' || !xj->dest[l])) { x->self_err = TRUE; ok = FALSE; continue; }
         }
-        if (!xf_one( &x, p, dst, left )) ok = FALSE;
+        if (!xf_one( x, p, dst, left )) ok = FALSE;
     }
-    x.done = x.total;
-    xf_tick( &x, L"" );
-    xf_close( &x );
-    if (x.errs)
+    x->done = x->total;
+    xf_tick( x, L"" );
+    xj->ok = ok && !x->cancel && !x->errs;
+    job_end( xj->job );
+    PostMessageW( main_wnd, WM_FM_JOBDONE, 0, (LPARAM)xj );
+    return 0;
+}
+
+/* runs on the UI thread when a transfer thread has finished */
+static void xf_finished( struct xjob *xj )
+{
+    WaitForSingleObject( xj->th, INFINITE );
+    CloseHandle( xj->th );
+    if (xj->x.self_err) MessageBoxW( main_wnd, L"A folder cannot be copied or moved into itself.", L"File Explorer", MB_OK | MB_ICONWARNING );
+    if (xj->x.errs)
     {
         WCHAR m[120];
-        wsprintfW( m, L"%d item(s) could not be %s (in use or no access).", x.errs, move ? L"moved" : L"copied" );
+        wsprintfW( m, L"%d item(s) could not be %s (in use or no access).", xj->x.errs, xj->move ? L"moved" : L"copied" );
         MessageBoxW( main_wnd, m, L"File Explorer", MB_OK | MB_ICONWARNING );
     }
     flash_when_done();
-    return ok && !x.cancel && !x.errs;
+    if (xj->ok)
+    {
+        if (xj->clean) undo_transfer( xj->move, xj->list, xj->dest );
+        if (xj->move && xj->clear_clip)
+        {
+            if (OpenClipboard( main_wnd )) { EmptyClipboard(); CloseClipboard(); }
+            clip_cut_active = FALSE;
+        }
+    }
+    free( xj->list );
+    free( xj );
+    reload_folder( TRUE );
+}
+
+/* flags: 1 = register an undo entry, 2 = empty the clipboard after a move (paste) */
+static BOOL fm_transfer( BOOL move, const WCHAR *list, const WCHAR *dest_dir, int flags )
+{
+    struct xjob *xj;
+    const WCHAR *p;
+    size_t len = 0;
+    int n = 0;
+    WCHAR title[64];
+
+    for (p = list; *p; p += lstrlenW( p ) + 1) { n++; len += lstrlenW( p ) + 1; }
+    if (!n) return FALSE;
+    if (fm_xfer_confirm)
+    {
+        WCHAR msg[MAX_PATH + 100];
+        wsprintfW( msg, L"%s %d item(s) to\n%s ?", move ? L"Move" : L"Copy", n, dest_dir );
+        if (MessageBoxW( main_wnd, msg, move ? L"Move" : L"Copy", MB_YESNO | MB_ICONQUESTION ) != IDYES) return FALSE;
+    }
+    if (!(xj = calloc( 1, sizeof(*xj) ))) return FALSE;
+    if (!(xj->list = malloc( (len + 2) * sizeof(WCHAR) ))) { free( xj ); return FALSE; }
+    memcpy( xj->list, list, (len + 1) * sizeof(WCHAR) );
+    xj->list[len] = 0;
+    lstrcpynW( xj->dest, dest_dir, MAX_PATH );
+    xj->move = move; xj->clean = (flags & 1) != 0; xj->clear_clip = (flags & 2) != 0;
+    xj->x.move = move;
+    xj->x.policy = fm_xfer_policy;
+    wsprintfW( title, L"%s %d item%s to %s", move ? L"Moving" : L"Copying", n, n == 1 ? L"" : L"s", PathFindFileNameW( dest_dir )[0] ? PathFindFileNameW( dest_dir ) : dest_dir );
+    xj->job = job_new( title );
+    if (!xj->job) { MessageBoxW( main_wnd, L"Too many operations are running. Wait for one to finish.", L"File Explorer", MB_OK | MB_ICONINFORMATION ); free( xj->list ); free( xj ); return FALSE; }
+    xj->x.job = xj->job;
+    job_panel_show();
+    xj->th = CreateThread( NULL, 0, xf_worker, xj, 0, NULL );
+    if (!xj->th)
+    {
+        job_end( xj->job );
+        free( xj->list ); free( xj );
+        return FALSE;
+    }
+    return TRUE;
 }
 
 static BOOL shell_op( UINT func, const WCHAR *from, const WCHAR *to, FILEOP_FLAGS flags, const WCHAR *what )
@@ -5029,18 +5373,9 @@ static void do_paste( void )
     {
         BOOL clean = transfer_clean( from, cur_path );
 
-        if (fm_transfer( move, from, cur_path ))
-        {
-            if (clean) undo_transfer( move, from, cur_path );
-            if (move)
-            {
-                if (OpenClipboard( main_wnd )) { EmptyClipboard(); CloseClipboard(); }
-                clip_cut_active = FALSE;
-            }
-        }
+        fm_transfer( move, from, cur_path, (clean ? 1 : 0) | (move ? 2 : 0) );
     }
     free( from );
-    reload_folder( TRUE );
 }
 
 static void do_delete( BOOL permanent )
@@ -5298,11 +5633,9 @@ static void transfer_to( BOOL move, const WCHAR *dest )
     {
         BOOL clean = transfer_clean( list, dest );
 
-        if (fm_transfer( move, list, dest ) && clean)
-            undo_transfer( move, list, dest );
+        fm_transfer( move, list, dest, clean ? 1 : 0 );
     }
     free( list );
-    reload_folder( TRUE );
 }
 
 static void transfer_menu( BOOL move, int x, int y )
@@ -5337,18 +5670,7 @@ static void transfer_menu( BOOL move, int x, int y )
     if (cmd >= IDM_QA_BASE && cmd < IDM_QA_BASE + idx) transfer_to( move, dests[cmd - IDM_QA_BASE] );
     else if (cmd == IDM_QA_BASE + 99)
     {
-        BROWSEINFOW bi;
-        LPITEMIDLIST pidl;
-
-        memset( &bi, 0, sizeof(bi) );
-        bi.hwndOwner = main_wnd;
-        bi.lpszTitle = move ? L"Move the selected items to:" : L"Copy the selected items to:";
-        bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-        if ((pidl = SHBrowseForFolderW( &bi )))
-        {
-            if (SHGetPathFromIDListW( pidl, p )) transfer_to( move, p );
-            CoTaskMemFree( pidl );
-        }
+        if (fm_pick( main_wnd, 2, move ? L"Move the selected items to:" : L"Copy the selected items to:", NULL, NULL, p, MAX_PATH )) transfer_to( move, p );
     }
 }
 
@@ -5524,6 +5846,7 @@ static int zip_rel_n;
 static WCHAR zip_only_prefix[300];                         /* zip_extract(): only this top-level entry */
 static BOOL zip_x_skipdos;                                 /* zip_extract(): leave out .wine\dos* */
 static BOOL zip_add_memory( struct zip_w *z, const char *name, const void *data, DWORD len );
+static struct fmjob *zj;                                      /* the job that is running inside zip_create_raw / zip_extract_raw */
 
 static BOOL zw_write( struct zip_w *z, const void *p, DWORD n )
 {
@@ -5651,6 +5974,11 @@ static void zip_add_path( struct zip_w *z, const WCHAR *full, const WCHAR *rel, 
     if (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return;
     dir = (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     if (!dir && d.nFileSizeHigh) return;                      /* no ZIP64 */
+    if (zj)
+    {
+        if (zj->cancel) { z->ok = FALSE; return; }
+        if (!dir) { lstrcpynW( zj->item, full, MAX_PATH ); zj->done += d.nFileSizeLow ? d.nFileSizeLow : 1; }
+    }
 
     lstrcpynW( relw, rel, MAX_PATH );
     for (i = 0; relw[i]; i++) if (relw[i] == '\\') relw[i] = '/';
@@ -5751,7 +6079,7 @@ static void zip_add_path( struct zip_w *z, const WCHAR *full, const WCHAR *rel, 
     }
 }
 
-static BOOL zip_create( const WCHAR *zip_path, const WCHAR *list )
+static BOOL zip_create_raw( const WCHAR *zip_path, const WCHAR *list )
 {
     struct zip_w z;
     const WCHAR *p;
@@ -5980,7 +6308,7 @@ static DWORD rd16( const BYTE *p ) { return p[0] | (p[1] << 8); }
 static DWORD rd32( const BYTE *p ) { return rd16( p ) | (rd16( p + 2 ) << 16); }
 
 /* extracts every entry; returns the number of files written, -1 when the archive cannot be read */
-static int zip_extract( const WCHAR *zip_path, const WCHAR *dest, int strip )
+static int zip_extract_raw( const WCHAR *zip_path, const WCHAR *dest, int strip )
 {
     HANDLE f = CreateFileW( zip_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
     BYTE tail[66000], *cd = NULL;
@@ -6046,6 +6374,12 @@ static int zip_extract( const WCHAR *zip_path, const WCHAR *dest, int strip )
         if (bad || lstrlenW( dest ) + lstrlenW( rel ) + 2 >= MAX_PATH) continue;
         path_join( out, dest, rel );
 
+        if (zj)
+        {
+            if (zj->cancel) break;
+            lstrcpynW( zj->item, rel, MAX_PATH );
+            zj->done += csize ? csize : 1;
+        }
         if (isdir) { make_dirs( out ); CreateDirectoryW( out, NULL ); continue; }
         if ((flags & 1) || (method != 0 && method != 8) || usize > 512u * 1024 * 1024) continue;   /* encrypted / unsupported */
 
@@ -6088,6 +6422,128 @@ static int zip_extract( const WCHAR *zip_path, const WCHAR *dest, int strip )
     free( cd );
     CloseHandle( f );
     return files;
+}
+
+/* ---- archive jobs: run in a worker thread (shown in the notification panel); one archive at a time touches the
+ *      zip settings above, other jobs (copy / move) keep running next to it ---- */
+struct zjob_arg
+{
+    BOOL create, ok;
+    int n, strip, reln;
+    WCHAR zip[MAX_PATH], dest[MAX_PATH], skip[40], only[300];
+    WCHAR *list;
+    const char *man_name, *man_text;
+    BOOL level, skipdos;
+    const WCHAR *rel[24];
+    struct fmjob *job;
+};
+static CRITICAL_SECTION zip_cs;
+static BOOL zip_cs_ready;
+
+static DWORD WINAPI zip_worker( LPVOID arg )
+{
+    struct zjob_arg *a = arg;
+    int i;
+
+    lstrcpynW( a->job->item, L"Waiting for the other archive job...", MAX_PATH );
+    EnterCriticalSection( &zip_cs );
+    zip_manifest_name = a->man_name; zip_manifest_text = a->man_text; zip_level = a->level;
+    lstrcpyW( zip_skip, a->skip ); lstrcpyW( zip_only_prefix, a->only ); zip_x_skipdos = a->skipdos;
+    zip_rel_n = a->reln;
+    for (i = 0; i < 24; i++) zip_rel_list[i] = a->rel[i];
+    zj = a->job;
+    a->job->item[0] = 0;
+    if (a->create)
+    {
+        const WCHAR *p;
+
+        for (p = a->list; *p; p += lstrlenW( p ) + 1) a->job->total += xf_tree_size( p );
+        a->ok = zip_create_raw( a->zip, a->list );
+    }
+    else
+    {
+        WIN32_FILE_ATTRIBUTE_DATA d;
+
+        if (GetFileAttributesExW( a->zip, GetFileExInfoStandard, &d )) a->job->total = d.nFileSizeLow ? d.nFileSizeLow : 1;
+        a->n = zip_extract_raw( a->zip, a->dest, a->strip );
+    }
+    zj = NULL;
+    LeaveCriticalSection( &zip_cs );
+    job_end( a->job );
+    return 0;
+}
+
+static void zip_job_title( BOOL create, const WCHAR *zip, WCHAR *out, int len )
+{
+    const WCHAR *ext = PathFindExtensionW( zip );
+    BOOL bk = !lstrcmpiW( ext, L".gs" ) || !lstrcmpiW( ext, L".wcb" ) || !lstrcmpiW( ext, L".wr" ) || !lstrcmpiW( ext, L".fmb" ) || !lstrcmpiW( ext, L".eb" );
+
+    wsprintfW( out, L"%s %s", create ? (bk ? L"Backing up to" : L"Compressing to") : (bk ? L"Restoring" : L"Extracting"), PathFindFileNameW( zip ) );
+    (void)len;
+}
+
+static BOOL zip_job_run( struct zjob_arg *a )
+{
+    WCHAR title[96];
+    HANDLE th;
+    int i;
+
+    if (!zip_cs_ready) { InitializeCriticalSection( &zip_cs ); zip_cs_ready = TRUE; }
+    a->man_name = zip_manifest_name; a->man_text = zip_manifest_text; a->level = zip_level;
+    lstrcpynW( a->skip, zip_skip, ARRAY_SIZE(a->skip) ); lstrcpynW( a->only, zip_only_prefix, ARRAY_SIZE(a->only) );
+    a->skipdos = zip_x_skipdos; a->reln = zip_rel_n;
+    for (i = 0; i < 24; i++) a->rel[i] = zip_rel_list[i];
+    zip_job_title( a->create, a->zip, title, ARRAY_SIZE(title) );
+    a->job = job_new( title );
+    if (a->job)
+    {
+        job_panel_show();
+        th = CreateThread( NULL, 0, zip_worker, a, 0, NULL );
+        if (th)
+        {
+            job_wait( th, a->job );
+            CloseHandle( th );
+            return TRUE;
+        }
+        job_end( a->job );
+    }
+    /* no free job slot: do it right here */
+    if (a->create) a->ok = zip_create_raw( a->zip, a->list ); else a->n = zip_extract_raw( a->zip, a->dest, a->strip );
+    return TRUE;
+}
+
+static BOOL zip_create( const WCHAR *zip_path, const WCHAR *list )
+{
+    struct zjob_arg *a = calloc( 1, sizeof(*a) );
+    const WCHAR *p;
+    size_t len = 0;
+    BOOL ok;
+
+    if (!a) return zip_create_raw( zip_path, list );
+    for (p = list; *p; p += lstrlenW( p ) + 1) len += lstrlenW( p ) + 1;
+    if (!(a->list = malloc( (len + 2) * sizeof(WCHAR) ))) { free( a ); return zip_create_raw( zip_path, list ); }
+    memcpy( a->list, list, (len + 1) * sizeof(WCHAR) );
+    a->list[len] = 0;
+    a->create = TRUE;
+    lstrcpynW( a->zip, zip_path, MAX_PATH );
+    zip_job_run( a );
+    ok = a->ok;
+    free( a->list ); free( a );
+    return ok;
+}
+
+static int zip_extract( const WCHAR *zip_path, const WCHAR *dest, int strip )
+{
+    struct zjob_arg *a = calloc( 1, sizeof(*a) );
+    int n;
+
+    if (!a) return zip_extract_raw( zip_path, dest, strip );
+    lstrcpynW( a->zip, zip_path, MAX_PATH ); lstrcpynW( a->dest, dest, MAX_PATH );
+    a->strip = strip;
+    zip_job_run( a );
+    n = a->n;
+    free( a );
+    return n;
 }
 
 static BOOL selected_is_zip( void )
@@ -6750,6 +7206,7 @@ static void run_modal( HWND wnd, HWND owner, const BOOL *done )
     MSG m;
     HWND first;
 
+    style_buttons( wnd );
     EnableWindow( owner, FALSE );
     ShowWindow( wnd, SW_SHOW );
     fm_force_fg( wnd );
@@ -7563,16 +8020,7 @@ static void do_backup( BOOL container )
     {
         if (container)
         {
-            BROWSEINFOW bi;
-            LPITEMIDLIST pidl;
-
-            memset( &bi, 0, sizeof(bi) );
-            bi.hwndOwner = main_wnd;
-            bi.lpszTitle = L"Choose the Winlator container folder to back up (for example Z:\\home\\xuser-1):";
-            bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-            if (!(pidl = SHBrowseForFolderW( &bi ))) return;
-            if (!SHGetPathFromIDListW( pidl, src )) src[0] = 0;
-            CoTaskMemFree( pidl );
+            if (!fm_pick( main_wnd, 2, L"Choose the Winlator container folder to back up (for example Z:\\home\\xuser-1)", NULL, L"Z:\\home", src, MAX_PATH )) return;
         }
         else lstrcpyW( src, cur_path );
     }
@@ -7621,16 +8069,8 @@ static void do_restore_backup( BOOL container )
     manifest_value( man, "date", date, ARRAY_SIZE(date) );
     if (container)
     {
-        BROWSEINFOW bi;
-        LPITEMIDLIST pidl;
-
-        memset( &bi, 0, sizeof(bi) );
-        bi.hwndOwner = main_wnd;
-        bi.lpszTitle = L"Choose the container folder to restore into (its .wine folder is moved aside first). Close the container first!";
-        bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-        if (!(pidl = SHBrowseForFolderW( &bi ))) { free( man ); return; }
-        if (!SHGetPathFromIDListW( pidl, target )) target[0] = 0;
-        CoTaskMemFree( pidl );
+        target[0] = 0;
+        if (!fm_pick( main_wnd, 2, L"Choose the container folder to restore into (close the container first)", NULL, L"Z:\\home", target, MAX_PATH )) { free( man ); return; }
         if (!target[0]) { free( man ); return; }
     }
     else if (!manifest_value( man, "path", target, MAX_PATH ) || !target[0]) { free( man ); return; }
@@ -8224,24 +8664,12 @@ static LRESULT CALLBACK fa_form_proc( HWND h, UINT m, WPARAM wp, LPARAM lp )
             }
             if (mode == 1)
             {
-                OPENFILENAMEW ofn;
-
                 p[0] = 0;
-                memset( &ofn, 0, sizeof(ofn) );
-                ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = h; ofn.lpstrFile = p; ofn.nMaxFile = MAX_PATH;
-                ofn.lpstrFilter = L"All files\0*.*\0"; ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
-                if (fm_get_open_file( &ofn )) SetWindowTextW( fl->hw, p );
+                if (fm_pick( h, 0, fl->label, L"All files\0*.*\0", NULL, p, MAX_PATH )) SetWindowTextW( fl->hw, p );
                 return 0;
             }
-            memset( &bi, 0, sizeof(bi) );
-            bi.hwndOwner = h;
-            bi.lpszTitle = fl->label;
-            bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_BROWSEINCLUDEFILES | BIF_NEWDIALOGSTYLE;
-            if ((pidl = SHBrowseForFolderW( &bi )))
-            {
-                if (SHGetPathFromIDListW( pidl, p )) SetWindowTextW( fl->hw, p );
-                CoTaskMemFree( pidl );
-            }
+            p[0] = 0;
+            if (fm_pick( h, 2, fl->label, NULL, NULL, p, MAX_PATH )) SetWindowTextW( fl->hw, p );
             return 0;
         }
         if (id == IDCANCEL) { f->result = 0; f->done = TRUE; DestroyWindow( h ); return 0; }
@@ -9181,20 +9609,7 @@ static void wel_unlock_cmd( void )
 /* ------------------------------------------------------------------ */
 static BOOL fa_browse( HWND owner, const WCHAR *title, WCHAR *out, BOOL files )
 {
-    BROWSEINFOW bi;
-    LPITEMIDLIST pidl;
-    BOOL ok = FALSE;
-
-    memset( &bi, 0, sizeof(bi) );
-    bi.hwndOwner = owner;
-    bi.lpszTitle = title;
-    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | (files ? BIF_BROWSEINCLUDEFILES : 0);
-    if ((pidl = SHBrowseForFolderW( &bi )))
-    {
-        ok = SHGetPathFromIDListW( pidl, out ) != 0;
-        CoTaskMemFree( pidl );
-    }
-    return ok;
+    return fm_pick( owner, files ? 3 : 2, title, files ? L"All files\0*.*\0" : NULL, NULL, out, MAX_PATH );
 }
 
 static BOOL fa_has_ext( const WCHAR *path, const WCHAR *ext ) { return !lstrcmpiW( PathFindExtensionW( path ), ext ); }
@@ -11516,15 +11931,10 @@ static LRESULT CALLBACK ow_proc( HWND h, UINT m, WPARAM wp, LPARAM lp )
         if (id == IDOK) { ow_use_selected( o ); return 0; }
         if (id == 303)
         {
-            OPENFILENAMEW ofn;
             WCHAR p[MAX_PATH];
 
             p[0] = 0;
-            memset( &ofn, 0, sizeof(ofn) );
-            ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = h; ofn.lpstrFile = p; ofn.nMaxFile = MAX_PATH;
-            ofn.lpstrFilter = L"Programs (*.exe)\0*.exe\0Shortcuts (*.lnk)\0*.lnk\0All files\0*.*\0"; ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
-            ofn.lpstrTitle = L"Choose another application";
-            if (fm_get_open_file( &ofn ))
+            if (fm_pick( h, 0, L"Choose another application", L"Programs (*.exe)\0*.exe\0Shortcuts (*.lnk)\0*.lnk\0All files\0*.*\0", NULL, p, MAX_PATH ))
             {
                 WCHAR tg[MAX_PATH];
 
@@ -11654,6 +12064,442 @@ static void open_with( void )
     if (o->il) ImageList_Destroy( o->il );
     (void)k;
     free( o->app ); free( o->vis ); free( o );
+}
+
+/* ------------------------------------------------------------------ */
+/* own open / save / browse-folder dialog (replaces the system common dialogs) */
+/* ------------------------------------------------------------------ */
+#define PK_OPEN   0
+#define PK_SAVE   1
+#define PK_FOLDER 2
+#define PK_ANY    3
+#define PK_MULTI  0x100
+
+static BOOL pk_isdir( const WCHAR *p ) { DWORD a = GetFileAttributesW( p ); return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY); }
+
+struct pk_item { WCHAR *name; DWORD attr; ULONGLONG size; FILETIME ft; int img; };
+
+struct pk
+{
+    HWND wnd, lv, addr, name, cmb;
+    HIMAGELIST il;
+    HBRUSH br;
+    WCHAR cur[MAX_PATH];
+    int mode, multi;
+    const WCHAR *filter;           /* OPENFILENAME style: desc\0pattern\0...\0\0 */
+    WCHAR pat[260];
+    struct pk_item *it;
+    int n, cap_n;
+    WCHAR *out;
+    int cap;
+    BOOL ok, done;
+};
+
+static void pk_free_items( struct pk *p )
+{
+    int i;
+
+    for (i = 0; i < p->n; i++) free( p->it[i].name );
+    p->n = 0;
+}
+
+static int pk_cmp( const void *a, const void *b )
+{
+    const struct pk_item *x = a, *y = b;
+    int dx = (x->attr & FILE_ATTRIBUTE_DIRECTORY) != 0, dy = (y->attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+    if (dx != dy) return dy - dx;
+    return lstrcmpiW( x->name, y->name );
+}
+
+static void pk_add( struct pk *p, const WCHAR *name, DWORD attr, ULONGLONG size, FILETIME ft )
+{
+    if (p->n >= p->cap_n)
+    {
+        struct pk_item *t = realloc( p->it, (p->cap_n ? p->cap_n * 2 : 256) * sizeof(*t) );
+
+        if (!t) return;
+        p->it = t; p->cap_n = p->cap_n ? p->cap_n * 2 : 256;
+    }
+    p->it[p->n].name = malloc( (lstrlenW( name ) + 1) * sizeof(WCHAR) );
+    if (!p->it[p->n].name) return;
+    lstrcpyW( p->it[p->n].name, name );
+    p->it[p->n].attr = attr; p->it[p->n].size = size; p->it[p->n].ft = ft; p->it[p->n].img = -1;
+    p->n++;
+}
+
+static void pk_fill( struct pk *p )
+{
+    WCHAR q[MAX_PATH + 4];
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+    FILETIME z = {0, 0};
+
+    pk_free_items( p );
+    if (!p->cur[0])
+    {
+        WCHAR dr[260], *d;
+
+        if (GetLogicalDriveStringsW( ARRAY_SIZE(dr), dr ))
+            for (d = dr; *d; d += lstrlenW( d ) + 1) pk_add( p, d, FILE_ATTRIBUTE_DIRECTORY, 0, z );
+    }
+    else
+    {
+        lstrcpyW( q, p->cur );
+        PathAddBackslashW( q );
+        lstrcatW( q, L"*" );
+        if ((h = FindFirstFileW( q, &fd )) != INVALID_HANDLE_VALUE)
+        {
+            do
+            {
+                BOOL dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+                if (!lstrcmpW( fd.cFileName, L"." ) || !lstrcmpW( fd.cFileName, L".." )) continue;
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) continue;
+                if (!dir && p->mode == PK_FOLDER) continue;
+                if (!dir && p->pat[0] && !PathMatchSpecW( fd.cFileName, p->pat )) continue;
+                pk_add( p, fd.cFileName, fd.dwFileAttributes, ((ULONGLONG)fd.nFileSizeHigh << 32) | fd.nFileSizeLow, fd.ftLastWriteTime );
+            } while (FindNextFileW( h, &fd ));
+            FindClose( h );
+        }
+        qsort( p->it, p->n, sizeof(*p->it), pk_cmp );
+    }
+    SendMessageW( p->lv, LVM_SETITEMCOUNT, p->n, LVSICF_NOINVALIDATEALL );
+    InvalidateRect( p->lv, NULL, TRUE );
+    SetWindowTextW( p->addr, p->cur[0] ? p->cur : L"This PC" );
+}
+
+static void pk_set_pattern( struct pk *p )
+{
+    int i = p->cmb ? (int)SendMessageW( p->cmb, CB_GETCURSEL, 0, 0 ) : 0, k;
+    const WCHAR *s = p->filter;
+
+    p->pat[0] = 0;
+    if (!s || p->mode == PK_FOLDER) return;
+    for (k = 0; *s; k++)
+    {
+        const WCHAR *pt = s + lstrlenW( s ) + 1;
+
+        if (k == i) { lstrcpynW( p->pat, pt, ARRAY_SIZE(p->pat) ); if (!lstrcmpW( p->pat, L"*.*" )) p->pat[0] = 0; return; }
+        s = pt + lstrlenW( pt ) + 1;
+    }
+}
+
+static void pk_go( struct pk *p, const WCHAR *path )
+{
+    WCHAR t[MAX_PATH];
+
+    if (path[0] && !pk_isdir( path )) return;
+    lstrcpynW( t, path, MAX_PATH );
+    if (lstrlenW( t ) == 2 && t[1] == ':') PathAddBackslashW( t );
+    if (lstrlenW( t ) > 3) PathRemoveBackslashW( t );
+    lstrcpyW( p->cur, t );
+    SetWindowTextW( p->name, L"" );
+    pk_fill( p );
+}
+
+static void pk_up( struct pk *p )
+{
+    WCHAR t[MAX_PATH];
+
+    if (!p->cur[0]) return;
+    if (lstrlenW( p->cur ) <= 3) { p->cur[0] = 0; pk_fill( p ); return; }
+    lstrcpyW( t, p->cur );
+    PathRemoveFileSpecW( t );
+    pk_go( p, t );
+}
+
+static void pk_full( struct pk *p, const WCHAR *name, WCHAR *out )
+{
+    if (name[1] == ':' || name[0] == '\\') lstrcpynW( out, name, MAX_PATH );
+    else { lstrcpynW( out, p->cur, MAX_PATH ); PathAddBackslashW( out ); lstrcatW( out, name ); }
+}
+
+/* appends one result; returns FALSE when the output is full */
+static void pk_emit( struct pk *p, const WCHAR *path )
+{
+    int l = lstrlenW( p->out );
+
+    if (l && l + 1 < p->cap) { p->out[l++] = '|'; p->out[l] = 0; }
+    if (l + lstrlenW( path ) + 1 < p->cap) lstrcatW( p->out, path );
+}
+
+static void pk_accept( struct pk *p )
+{
+    WCHAR nm[MAX_PATH], full[MAX_PATH];
+    int i = -1;
+    BOOL any = FALSE;
+
+    p->out[0] = 0;
+    GetWindowTextW( p->name, nm, ARRAY_SIZE(nm) );
+    if (GetFocus() == p->addr)
+    {
+        GetWindowTextW( p->addr, full, ARRAY_SIZE(full) );
+        if (!lstrcmpiW( full, L"This PC" )) { p->cur[0] = 0; pk_fill( p ); return; }
+        if (pk_isdir( full )) { pk_go( p, full ); return; }
+        if (p->mode == PK_OPEN && GetFileAttributesW( full ) != INVALID_FILE_ATTRIBUTES) { pk_emit( p, full ); p->ok = p->done = TRUE; return; }
+        MessageBoxW( p->wnd, L"That location was not found.", L"Open", MB_OK | MB_ICONINFORMATION );
+        return;
+    }
+    if (p->mode == PK_SAVE)
+    {
+        if (!nm[0] || !p->cur[0]) return;
+        pk_full( p, nm, full );
+        if (pk_isdir( full )) { pk_go( p, full ); return; }
+        if (GetFileAttributesW( full ) != INVALID_FILE_ATTRIBUTES &&
+            MessageBoxW( p->wnd, L"This file already exists. Do you want to replace it?", L"Save", MB_YESNO | MB_ICONQUESTION ) != IDYES) return;
+        pk_emit( p, full ); p->ok = p->done = TRUE;
+        return;
+    }
+    /* open file / folder: the selected rows first */
+    while ((i = (int)SendMessageW( p->lv, LVM_GETNEXTITEM, i, LVNI_SELECTED )) >= 0 && i < p->n)
+    {
+        BOOL dir = (p->it[i].attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+        if (!p->cur[0]) lstrcpynW( full, p->it[i].name, MAX_PATH ); else pk_full( p, p->it[i].name, full );
+        if (p->mode == PK_FOLDER ? dir : (p->mode == PK_ANY ? TRUE : !dir)) { pk_emit( p, full ); any = TRUE; if (!p->multi) break; }
+        else if (dir && !any && SendMessageW( p->lv, LVM_GETSELECTEDCOUNT, 0, 0 ) == 1) { pk_go( p, full ); return; }
+    }
+    if (!any && nm[0])
+    {
+        pk_full( p, nm, full );
+        if (GetFileAttributesW( full ) == INVALID_FILE_ATTRIBUTES) { MessageBoxW( p->wnd, L"That file or folder was not found.", L"Open", MB_OK | MB_ICONINFORMATION ); return; }
+        if (pk_isdir( full ) && p->mode == PK_OPEN) { pk_go( p, full ); return; }
+        pk_emit( p, full ); any = TRUE;
+    }
+    if (!any && p->mode == PK_FOLDER && p->cur[0]) { pk_emit( p, p->cur ); any = TRUE; }
+    if (any) p->ok = p->done = TRUE;
+}
+
+static LRESULT CALLBACK pk_proc( HWND h, UINT m, WPARAM wp, LPARAM lp )
+{
+    struct pk *p = (struct pk *)GetWindowLongPtrW( h, GWLP_USERDATA );
+
+    switch (m)
+    {
+    case WM_CREATE:
+    {
+        CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
+        int mg = S( 14 ), W = S( 660 ), y = mg, i;
+        HWND c;
+        LVCOLUMNW col;
+        SHFILEINFOW sfi;
+        const WCHAR *okt;
+
+        p = (struct pk *)cs->lpCreateParams;
+        SetWindowLongPtrW( h, GWLP_USERDATA, (LONG_PTR)p );
+        p->wnd = h;
+        c = CreateWindowExW( 0, L"BUTTON", L"\x2191", WS_CHILD | WS_VISIBLE | WS_TABSTOP, mg, y, S( 36 ), S( 28 ), h, (HMENU)(INT_PTR)310, fm_inst, NULL );
+        SendMessageW( c, WM_SETFONT, (WPARAM)font_ui, TRUE );
+        c = CreateWindowExW( 0, L"BUTTON", L"This PC", WS_CHILD | WS_VISIBLE | WS_TABSTOP, mg + S( 42 ), y, S( 80 ), S( 28 ), h, (HMENU)(INT_PTR)314, fm_inst, NULL );
+        SendMessageW( c, WM_SETFONT, (WPARAM)font_ui, TRUE );
+        p->addr = CreateWindowExW( 0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, mg + S( 130 ), y, W - 2 * mg - S( 130 ), S( 28 ), h, (HMENU)(INT_PTR)311, fm_inst, NULL );
+        SendMessageW( p->addr, WM_SETFONT, (WPARAM)font_ui, TRUE );
+        SendMessageW( p->addr, EM_SETLIMITTEXT, MAX_PATH - 1, 0 );
+        y += S( 36 );
+        p->lv = CreateWindowExW( WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS | (p->multi ? 0 : LVS_SINGLESEL),
+                                 mg, y, W - 2 * mg, S( 330 ), h, (HMENU)(INT_PTR)301, fm_inst, NULL );
+        SendMessageW( p->lv, WM_SETFONT, (WPARAM)font_ui, TRUE );
+        SendMessageW( p->lv, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER );
+        SendMessageW( p->lv, LVM_SETBKCOLOR, 0, (LPARAM)thm.bg ); SendMessageW( p->lv, LVM_SETTEXTBKCOLOR, 0, (LPARAM)thm.bg ); SendMessageW( p->lv, LVM_SETTEXTCOLOR, 0, (LPARAM)thm.text );
+        memset( &sfi, 0, sizeof(sfi) );
+        p->il = (HIMAGELIST)SHGetFileInfoW( L"C:\\", 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_SMALLICON );
+        if (p->il) SendMessageW( p->lv, LVM_SETIMAGELIST, LVSIL_SMALL, (LPARAM)p->il );
+        memset( &col, 0, sizeof(col) );
+        col.mask = LVCF_WIDTH | LVCF_TEXT; col.cx = S( 330 ); col.pszText = (WCHAR *)L"Name";
+        SendMessageW( p->lv, LVM_INSERTCOLUMNW, 0, (LPARAM)&col );
+        col.cx = S( 170 ); col.pszText = (WCHAR *)L"Date modified";
+        SendMessageW( p->lv, LVM_INSERTCOLUMNW, 1, (LPARAM)&col );
+        col.cx = S( 100 ); col.pszText = (WCHAR *)L"Size";
+        SendMessageW( p->lv, LVM_INSERTCOLUMNW, 2, (LPARAM)&col );
+        y += S( 338 );
+        c = CreateWindowExW( 0, L"STATIC", p->mode == PK_FOLDER ? L"Folder:" : L"File name:", WS_CHILD | WS_VISIBLE, mg, y + S( 4 ), S( 84 ), S( 22 ), h, NULL, fm_inst, NULL );
+        SendMessageW( c, WM_SETFONT, (WPARAM)font_ui, TRUE );
+        p->name = CreateWindowExW( 0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, mg + S( 90 ), y, W - 2 * mg - S( 90 ), S( 28 ), h, (HMENU)(INT_PTR)312, fm_inst, NULL );
+        SendMessageW( p->name, WM_SETFONT, (WPARAM)font_ui, TRUE );
+        SendMessageW( p->name, EM_SETLIMITTEXT, MAX_PATH - 1, 0 );
+        y += S( 36 );
+        p->cmb = NULL;
+        if (p->filter && p->mode != PK_FOLDER)
+        {
+            const WCHAR *s = p->filter;
+
+            c = CreateWindowExW( 0, L"STATIC", L"File type:", WS_CHILD | WS_VISIBLE, mg, y + S( 4 ), S( 84 ), S( 22 ), h, NULL, fm_inst, NULL );
+            SendMessageW( c, WM_SETFONT, (WPARAM)font_ui, TRUE );
+            p->cmb = CreateWindowExW( 0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, mg + S( 90 ), y, S( 300 ), S( 200 ), h, (HMENU)(INT_PTR)313, fm_inst, NULL );
+            SendMessageW( p->cmb, WM_SETFONT, (WPARAM)font_ui, TRUE );
+            while (*s) { SendMessageW( p->cmb, CB_ADDSTRING, 0, (LPARAM)s ); s += lstrlenW( s ) + 1; s += lstrlenW( s ) + 1; }
+            SendMessageW( p->cmb, CB_SETCURSEL, 0, 0 );
+        }
+        okt = p->mode == PK_SAVE ? L"Save" : p->mode == PK_FOLDER ? L"Select folder" : p->mode == PK_ANY ? L"Select" : L"Open";
+        c = CreateWindowExW( 0, L"BUTTON", okt, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, W - mg - S( 214 ), y, S( 110 ), S( 30 ), h, (HMENU)IDOK, fm_inst, NULL );
+        SendMessageW( c, WM_SETFONT, (WPARAM)font_ui, TRUE );
+        c = CreateWindowExW( 0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP, W - mg - S( 96 ), y, S( 96 ), S( 30 ), h, (HMENU)IDCANCEL, fm_inst, NULL );
+        SendMessageW( c, WM_SETFONT, (WPARAM)font_ui, TRUE );
+        {
+            RECT r;
+
+            SetRect( &r, 0, 0, W, y + S( 30 ) + mg );
+            AdjustWindowRectEx( &r, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_TOOLWINDOW );
+            SetWindowPos( h, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER );
+        }
+        (void)i;
+        pk_set_pattern( p );
+        pk_fill( p );
+        return 0;
+    }
+    case WM_ERASEBKGND:
+    {
+        RECT r;
+        HBRUSH b = CreateSolidBrush( thm.bg );
+
+        GetClientRect( h, &r );
+        FillRect( (HDC)wp, &r, b );
+        DeleteObject( b );
+        return 1;
+    }
+    case WM_CTLCOLORSTATIC: case WM_CTLCOLORBTN: case WM_CTLCOLOREDIT: case WM_CTLCOLORLISTBOX:
+        if (p && p->br)
+        {
+            SetTextColor( (HDC)wp, thm.text );
+            SetBkColor( (HDC)wp, thm.bg );
+            return (LRESULT)p->br;
+        }
+        break;
+    case WM_NOTIFY:
+    {
+        NMHDR *nh = (NMHDR *)lp;
+
+        if (!p || nh->idFrom != 301) break;
+        if (nh->code == LVN_GETDISPINFOW)
+        {
+            NMLVDISPINFOW *di = (NMLVDISPINFOW *)lp;
+            int i = di->item.iItem;
+
+            if (i < 0 || i >= p->n) return 0;
+            if (di->item.mask & LVIF_IMAGE)
+            {
+                if (p->it[i].img < 0)
+                {
+                    SHFILEINFOW sfi;
+                    WCHAR full[MAX_PATH];
+
+                    if (!p->cur[0]) lstrcpyW( full, p->it[i].name ); else pk_full( p, p->it[i].name, full );
+                    memset( &sfi, 0, sizeof(sfi) );
+                    if (p->it[i].attr & FILE_ATTRIBUTE_DIRECTORY)
+                        SHGetFileInfoW( full, FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_SMALLICON | (p->cur[0] ? SHGFI_USEFILEATTRIBUTES : 0) );
+                    else
+                        SHGetFileInfoW( full, FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_SMALLICON | ((lstrcmpiW( PathFindExtensionW( full ), L".exe" ) && lstrcmpiW( PathFindExtensionW( full ), L".lnk" )) ? SHGFI_USEFILEATTRIBUTES : 0) );
+                    p->it[i].img = sfi.iIcon;
+                }
+                di->item.iImage = p->it[i].img;
+            }
+            if (di->item.mask & LVIF_TEXT)
+            {
+                if (di->item.iSubItem == 0) lstrcpynW( di->item.pszText, p->it[i].name, di->item.cchTextMax );
+                else if (di->item.iSubItem == 1 && p->cur[0] && (p->it[i].ft.dwLowDateTime || p->it[i].ft.dwHighDateTime))
+                {
+                    FILETIME lf;
+                    SYSTEMTIME st;
+
+                    FileTimeToLocalFileTime( &p->it[i].ft, &lf );
+                    FileTimeToSystemTime( &lf, &st );
+                    wsprintfW( di->item.pszText, L"%02d/%02d/%04d %02d:%02d", st.wDay, st.wMonth, st.wYear, st.wHour, st.wMinute );
+                }
+                else if (di->item.iSubItem == 2 && !(p->it[i].attr & FILE_ATTRIBUTE_DIRECTORY))
+                    wsprintfW( di->item.pszText, L"%u KB", (unsigned)((p->it[i].size + 1023) >> 10) );
+                else di->item.pszText[0] = 0;
+            }
+            return 0;
+        }
+        if (nh->code == LVN_ITEMCHANGED)
+        {
+            NMLISTVIEW *nl = (NMLISTVIEW *)lp;
+
+            if ((nl->uNewState & LVIS_SELECTED) && !p->multi && nl->iItem >= 0 && nl->iItem < p->n && p->mode != PK_FOLDER &&
+                !(p->it[nl->iItem].attr & FILE_ATTRIBUTE_DIRECTORY))
+                SetWindowTextW( p->name, p->it[nl->iItem].name );
+            else if ((nl->uNewState & LVIS_SELECTED) && !p->multi && nl->iItem >= 0 && nl->iItem < p->n && p->mode == PK_FOLDER)
+                SetWindowTextW( p->name, p->it[nl->iItem].name );
+            return 0;
+        }
+        if (nh->code == NM_DBLCLK)
+        {
+            int i = ((NMITEMACTIVATE *)lp)->iItem;
+            WCHAR full[MAX_PATH];
+
+            if (i < 0 || i >= p->n) return 0;
+            if (!p->cur[0]) lstrcpyW( full, p->it[i].name ); else pk_full( p, p->it[i].name, full );
+            if (p->it[i].attr & FILE_ATTRIBUTE_DIRECTORY) pk_go( p, full );
+            else if (p->mode == PK_OPEN) { pk_emit( p, full ); p->ok = p->done = TRUE; }
+            else if (p->mode == PK_SAVE) { SetWindowTextW( p->name, p->it[i].name ); pk_accept( p ); }
+            return 0;
+        }
+        break;
+    }
+    case WM_COMMAND:
+    {
+        int id = LOWORD( wp );
+
+        if (!p) break;
+        if (id == IDOK) { pk_accept( p ); return 0; }
+        if (id == IDCANCEL) { p->done = TRUE; return 0; }
+        if (id == 310) { pk_up( p ); return 0; }
+        if (id == 314) { p->cur[0] = 0; pk_fill( p ); return 0; }
+        if (id == 313 && HIWORD( wp ) == CBN_SELCHANGE) { pk_set_pattern( p ); pk_fill( p ); return 0; }
+        break;
+    }
+    case WM_CLOSE:
+        if (p) p->done = TRUE;
+        return 0;
+    }
+    return DefWindowProcW( h, m, wp, lp );
+}
+
+/* mode: PK_OPEN / PK_SAVE / PK_FOLDER (| PK_MULTI); filter: OPENFILENAME style or NULL;
+ * the result goes into out (several results are joined with '|') */
+static BOOL fm_pick( HWND owner, int mode, const WCHAR *title, const WCHAR *filter, const WCHAR *start, WCHAR *out, int cap )
+{
+    static BOOL reg;
+    struct pk *p = calloc( 1, sizeof(*p) );
+    HWND w;
+    BOOL ok = FALSE;
+
+    if (!p) return FALSE;
+    fa_ui_init();
+    if (!reg)
+    {
+        WNDCLASSEXW wc;
+
+        memset( &wc, 0, sizeof(wc) );
+        wc.cbSize = sizeof(wc); wc.lpfnWndProc = pk_proc; wc.hInstance = fm_inst;
+        wc.hCursor = LoadCursorW( NULL, (LPCWSTR)IDC_ARROW ); wc.lpszClassName = L"WineFmPicker";
+        RegisterClassExW( &wc );
+        reg = TRUE;
+    }
+    p->mode = mode & 0xff; p->multi = (mode & PK_MULTI) != 0;
+    p->filter = filter; p->out = out; p->cap = cap; out[0] = 0;
+    if (start && start[0]) lstrcpynW( p->cur, start, MAX_PATH );
+    if (p->cur[0] && !pk_isdir( p->cur ))
+    {
+        PathRemoveFileSpecW( p->cur );
+        if (!pk_isdir( p->cur )) p->cur[0] = 0;
+    }
+    if (!p->cur[0]) lstrcpynW( p->cur, cur_path[0] && pk_isdir( cur_path ) ? cur_path : L"", MAX_PATH );
+    p->br = CreateSolidBrush( thm.bg );
+    w = CreateWindowExW( WS_EX_TOOLWINDOW, L"WineFmPicker", title ? title : L"Open", WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S( 680 ), S( 520 ), owner ? owner : main_wnd, NULL, fm_inst, p );
+    if (w)
+    {
+        fa_center( w, owner ? owner : main_wnd );
+        run_modal( w, owner ? owner : main_wnd, &p->done );
+        ok = p->ok;
+        DestroyWindow( w );
+    }
+    DeleteObject( p->br );
+    pk_free_items( p );
+    free( p->it );
+    free( p );
+    return ok;
 }
 
 /* the cascade of the context menu: the applications used before for this file type */
@@ -11989,6 +12835,7 @@ struct opt_def { int page, kind; const WCHAR *label; int id; };
 
 #define OPT_ID_DBLUP    9001
 #define OPT_ID_CONFIRM  9002
+#define OPT_ID_DRAG     9003
 #define OPT_ID_POLICY   9003
 #define OPT_ID_ACCENT   9004
 #define OPT_ID_VIEWMODE 9005
@@ -12014,6 +12861,7 @@ static const struct opt_def opt_defs[] =
     { OPT_VIEW,    OPT_COMBO,  L"View",                                    OPT_ID_VIEWMODE },
     { OPT_VIEW,    OPT_COMBO,  L"Sort by",                                 OPT_ID_SORT },
     { OPT_TRANSFER,OPT_CHECK,  L"Ask before copying or moving files",      OPT_ID_CONFIRM },
+    { OPT_TRANSFER,OPT_CHECK,  L"Drag and drop files to copy / move (off by default)", OPT_ID_DRAG },
     { OPT_TRANSFER,OPT_COMBO,  L"When a file with the same name exists",   OPT_ID_POLICY },
     { OPT_ICONS,   OPT_BUTTON, L"Icon for this file type...",              OPT_ID_EXTICON },
     { OPT_ICONS,   OPT_BUTTON, L"Remove the icon of this file type",       OPT_ID_EXTRESET },
@@ -12045,6 +12893,7 @@ static BOOL opt_checked( int id )
     {
     case OPT_ID_DBLUP: return fm_dblclick_up;
     case OPT_ID_CONFIRM: return fm_xfer_confirm;
+    case OPT_ID_DRAG: return fm_drag_on;
     }
     return cmd_checked( id );
 }
@@ -12138,6 +12987,7 @@ static void opt_build_page( int page )
         SendMessageW( t, WM_SETFONT, (WPARAM)font_ui, TRUE );
         opt_ctl[opt_n_ctl] = t; opt_ctl_def[opt_n_ctl++] = -1;
     }
+    style_buttons( opt_wnd );
 }
 
 static void opt_icon_action( int id )
@@ -12175,6 +13025,7 @@ static void opt_command( int idx, int code )
     {
         if (d->id == OPT_ID_DBLUP) { fm_dblclick_up = !fm_dblclick_up; save_prefs(); }
         else if (d->id == OPT_ID_CONFIRM) { fm_xfer_confirm = !fm_xfer_confirm; save_prefs(); }
+        else if (d->id == OPT_ID_DRAG) { fm_drag_on = !fm_drag_on; save_prefs(); }
         else do_command( d->id );
         if (c) SendMessageW( c, BM_SETCHECK, opt_checked( d->id ) ? BST_CHECKED : BST_UNCHECKED, 0 );
     }
@@ -12435,9 +13286,15 @@ static void do_command( int id )
         break;
     case IDM_NEW_SHORTCUT: create_shortcuts( cur_path[0] ? cur_path : L"C:\\" ); reload_folder( TRUE ); break;
     case IDM_DESKTOP_SHORTCUT:
-        special_folder( CSIDL_DESKTOPDIRECTORY, path );
-        if (path[0]) create_shortcuts( path );
+    {
+        int si = next_selected( -1 );
+
+        cs_pre_target[0] = 0;
+        if (si >= 0) selected_path( si, cs_pre_target ); else lstrcpynW( cs_pre_target, cur_path, MAX_PATH );
+        ui_custom_shortcut_create( main_wnd, CSIDL_DESKTOPDIRECTORY, NULL, 0 );
+        cs_pre_target[0] = 0;
         break;
+    }
     case IDM_NEWWINDOW:
         if (cur_path[0]) { WCHAR a[MAX_PATH + 16]; wsprintfW( a, L"/n,/root,\"%s\"", cur_path ); spawn_self( a ); }
         else spawn_self( L"/n,/root,::{20D04FE0-3AEA-1069-A2D8-08002B30309D}" );
@@ -12808,8 +13665,10 @@ static void list_item_text( NMLVDISPINFOW *di )
     if (di->item.mask & LVIF_IMAGE) di->item.iImage = item_icon( idx );
     if (di->item.mask & LVIF_COLUMNS)
     {
-        di->item.cColumns = 2;
-        di->item.puColumns = tile_cols;
+        static UINT pc_cols1[1] = { 2 };
+
+        if (!cur_path[0] && !in_search_results) { di->item.cColumns = 1; di->item.puColumns = pc_cols1; }
+        else { di->item.cColumns = 2; di->item.puColumns = tile_cols; }
     }
     if (di->item.mask & LVIF_TEXT)
     {
@@ -12830,8 +13689,20 @@ static void list_item_text( NMLVDISPINFOW *di )
             switch (di->item.iSubItem)
             {
             case 0: lstrcpyW( buf, it->label ); break;
-            case 1: lstrcpyW( buf, L"Drive" ); break;
-            case 2: if (it->total) fmt_size_nice( it->total, buf ); break;
+            case 1: lstrcpyW( buf, it->size == 1 ? L"System folder" : L"Drive" ); break;
+            case 2:
+                if (SendMessageW( list_wnd, LVM_GETVIEW, 0, 0 ) == LV_VIEW_TILE)
+                {
+                    if (it->total)
+                    {
+                        WCHAR a[40], b[40];
+
+                        fmt_size_nice( it->free_bytes, a ); fmt_size_nice( it->total, b );
+                        wsprintfW( buf, L"%s free of %s", a, b );
+                    }
+                }
+                else if (it->total) fmt_size_nice( it->total, buf );
+                break;
             case 3: if (it->total) fmt_size_nice( it->free_bytes, buf ); break;
             }
         }
@@ -12889,9 +13760,20 @@ static LRESULT on_notify( NMHDR *nh )
             if (nm->uChanged & LVIF_STATE) update_selection_info();
             return 0;
         }
+        case NM_CLICK:
+        {
+            NMITEMACTIVATE *ia = (NMITEMACTIVATE *)nh;
+
+            /* "+ New backup / + New rule" and "History" at the top of the backup lists open with one click */
+            if (ia->iItem >= 0 && ia->iItem < n_order && fa_view_ext[0] && !in_search_results && !lstrcmpiW( cur_path, fa_view_dir ) &&
+                fa_head_rank( &items[order[ia->iItem]] ) < 2)
+                open_item( ia->iItem );
+            return 0;
+        }
         case NM_DBLCLK:
         {
             NMITEMACTIVATE *ia = (NMITEMACTIVATE *)nh;
+            if (ia->iItem >= 0 && fa_head_rank( &items[order[ia->iItem]] ) < 2 && fa_view_ext[0] && !lstrcmpiW( cur_path, fa_view_dir )) return 0;
             if (ia->iItem >= 0) open_item( ia->iItem );
             else if (cur_path[0] && fm_dblclick_up) go_up();
             return 0;
@@ -12908,6 +13790,40 @@ static LRESULT on_notify( NMHDR *nh )
         {
             NMLVCUSTOMDRAW *cd = (NMLVCUSTOMDRAW *)nh;
 
+            if (!cur_path[0] && !in_search_results)
+            {
+                /* This PC: the free-space bar under each drive, like Windows 10 */
+                if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYPOSTPAINT;
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT)
+                {
+                    int row = (int)cd->nmcd.dwItemSpec;
+
+                    if (row >= 0 && row < n_order && items[order[row]].total)
+                    {
+                        struct item *di = &items[order[row]];
+                        RECT rc, bar, fill;
+                        BOOL dark = (GetRValue( thm.bg ) + GetGValue( thm.bg ) + GetBValue( thm.bg )) < 384;
+                        ULONGLONG used = di->total - di->free_bytes;
+                        HBRUSH tr = CreateSolidBrush( dark ? RGB(70,70,70) : RGB(218,218,218) );
+                        HBRUSH fb = CreateSolidBrush( used * 100 / di->total >= 90 ? RGB(218,38,38) : RGB(38,160,218) );
+
+                        rc.left = LVIR_BOUNDS;
+                        SendMessageW( list_wnd, LVM_GETITEMRECT, row, (LPARAM)&rc );
+                        bar.left = rc.left + S( 54 ); bar.right = rc.right - S( 12 ); bar.bottom = rc.bottom - S( 12 ); bar.top = bar.bottom - S( 10 );
+                        if (bar.right > bar.left)
+                        {
+                            fill = bar;
+                            fill.right = bar.left + (int)((bar.right - bar.left) * used / di->total);
+                            FillRect( cd->nmcd.hdc, &bar, tr );
+                            FillRect( cd->nmcd.hdc, &fill, fb );
+                        }
+                        DeleteObject( tr ); DeleteObject( fb );
+                    }
+                    return CDRF_DODEFAULT;
+                }
+                return CDRF_DODEFAULT;
+            }
             if (!zebra) return CDRF_DODEFAULT;
             if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
             if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT)
@@ -12937,6 +13853,7 @@ static LRESULT on_notify( NMHDR *nh )
         {
             NMLISTVIEW *nl = (NMLISTVIEW *)nh;
 
+            if (!fm_drag_on) return 0;
             /* like other file managers: dragging an unselected item selects it first */
             if (nl->iItem >= 0 && !(SendMessageW( list_wnd, LVM_GETITEMSTATE, (WPARAM)nl->iItem, LVIS_SELECTED ) & LVIS_SELECTED))
             {
@@ -13010,6 +13927,7 @@ static LRESULT on_notify( NMHDR *nh )
             struct tnode *n = tree_node( nm->itemNew.hItem );
             if (!tree_syncing && n)
             {
+                tree_just_sel = (GetKeyState( VK_LBUTTON ) & 0x8000) != 0;
                 if (n->kind == 1) navigate( L"", TRUE );
                 else if (n->kind == 5) { int cmd = StrToIntW( n->path ); if (cmd) fa_nav_open( cmd ); }
                 else if (n->kind == 6)       /* a Wine program: its folder opens in the list, double-click runs it */
@@ -13020,6 +13938,27 @@ static LRESULT on_notify( NMHDR *nh )
                     if (tg[0] && GetFileAttributesW( tg ) != INVALID_FILE_ATTRIBUTES) { PathRemoveFileSpecW( tg ); if (tg[0]) navigate( tg, TRUE ); }
                 }
                 else if (n->kind >= 2) navigate( n->path, TRUE );
+            }
+            return 0;
+        }
+        case NM_CLICK:
+        {
+            POINT pt;
+            TVHITTESTINFO hi;
+
+            if (tree_just_sel) { tree_just_sel = FALSE; return 0; }
+            GetCursorPos( &pt );
+            hi.pt = pt;
+            ScreenToClient( tree_wnd, &hi.pt );
+            if (SendMessageW( tree_wnd, TVM_HITTEST, 0, (LPARAM)&hi ) && hi.hItem && (hi.flags & (TVHT_ONITEMLABEL | TVHT_ONITEMICON)) &&
+                hi.hItem == (HTREEITEM)SendMessageW( tree_wnd, TVM_GETNEXTITEM, TVGN_CARET, 0 ))
+            {
+                struct tnode *cn = tree_node( hi.hItem );
+
+                /* clicking the folder / drive that is already selected opens its top directory again */
+                if (cn && (cn->kind == 2 || cn->kind == 3)) navigate( cn->path, TRUE );
+                else if (cn && cn->kind == 1) navigate( L"", TRUE );
+                else if (cn && cn->kind == 5) { int cmd = StrToIntW( cn->path ); if (cmd) fa_nav_open( cmd ); }
             }
             return 0;
         }
@@ -13184,6 +14123,16 @@ static LRESULT CALLBACK main_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 
     switch (msg)
     {
+    case WM_FM_JOBDONE:
+        xf_finished( (struct xjob *)lp );
+        return 0;
+    case WM_FM_JOBASK:
+    {
+        struct xf_askcall *c = (struct xf_askcall *)lp;
+
+        c->result = xf_ask_conflict( c->x, c->src, c->dst, c->remaining );
+        return 0;
+    }
     case WM_CREATE:
         main_wnd = hwnd;
         create_children( hwnd );
@@ -14627,58 +15576,21 @@ BOOL ui_choose_color( HWND owner, COLORREF *color )
 
 BOOL ui_save_file( HWND owner, WCHAR *path, int len, const WCHAR *filter, const WCHAR *defext )
 {
-    BOOL (WINAPI *pGetSaveFileNameW)( LPOPENFILENAMEW );
-    HMODULE lib;
-    OPENFILENAMEW ofn;
-    BOOL ok;
+    WCHAR init[MAX_PATH];
 
-    if (!(lib = LoadLibraryW( L"comdlg32.dll" ))) return FALSE;
-    pGetSaveFileNameW = (void *)GetProcAddress( lib, "GetSaveFileNameW" );
-    if (!pGetSaveFileNameW)
+    lstrcpynW( init, path, MAX_PATH );
+    if (!fm_pick( owner, 1, L"Save as", filter, init, path, len )) return FALSE;
+    if (defext && defext[0] && !PathFindExtensionW( path )[0] && lstrlenW( path ) + lstrlenW( defext ) + 2 < len)
     {
-        FreeLibrary( lib );
-        return FALSE;
+        lstrcatW( path, L"." );
+        lstrcatW( path, defext );
     }
-    memset( &ofn, 0, sizeof(ofn) );
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = owner;
-    ofn.lpstrFilter = filter;
-    ofn.lpstrFile = path;
-    ofn.nMaxFile = len;
-    ofn.lpstrDefExt = defext;
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
-    ok = pGetSaveFileNameW( &ofn );
-    FreeLibrary( lib );
-    return ok;
+    return TRUE;
 }
 
 BOOL ui_browse_file( HWND owner, WCHAR *path, int len, const WCHAR *filter )
 {
-    BOOL (WINAPI *pGetOpenFileNameW)( LPOPENFILENAMEW );
-    HMODULE lib;
-    OPENFILENAMEW ofn;
-    BOOL ok;
-
-    if (!(lib = LoadLibraryW( L"comdlg32.dll" ))) return FALSE;
-    pGetOpenFileNameW = (void *)GetProcAddress( lib, "GetOpenFileNameW" );
-    if (!pGetOpenFileNameW)
-    {
-        FreeLibrary( lib );
-        return FALSE;
-    }
-
-    memset( &ofn, 0, sizeof(ofn) );
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = owner;
-    ofn.lpstrFilter = filter;
-    ofn.lpstrFile = path;
-    ofn.nMaxFile = len;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
-
-    path[0] = 0;
-    ok = pGetOpenFileNameW( &ofn );
-    FreeLibrary( lib );
-    return ok;
+    return fm_pick( owner, 0, L"Open", filter, NULL, path, len );
 }
 
 /* ------------------------------------------------------------------ */
@@ -15045,7 +15957,7 @@ BOOL ui_menu_handle( UINT msg, LPARAM lp, LRESULT *result )
             }
             m->itemWidth = ui_scale( 48 ) + size.cx + ui_scale( d->popup ? 28 : 18 );
             if (wcschr( d->text, '\t' )) m->itemWidth += ui_scale( 24 );     /* gap before the shortcut text */
-            m->itemHeight = ui_scale( 34 );
+            m->itemHeight = ui_scale( 31 );
         }
         *result = TRUE;
         return TRUE;
@@ -15057,7 +15969,7 @@ BOOL ui_menu_handle( UINT msg, LPARAM lp, LRESULT *result )
         BOOL dark = menu_is_dark(), hot = (di->itemState & ODS_SELECTED) && !(di->itemState & ODS_GRAYED);
         COLORREF bg = dark ? RGB(43,43,43) : RGB(255,255,255);
         COLORREF fg = dark ? RGB(255,255,255) : RGB(0,0,0);
-        COLORREF hl = dark ? RGB(72,72,72) : RGB(224,224,224);
+        COLORREF hl = ui_blend( thm.accent ? thm.accent : RGB(0,120,215), bg, dark ? 62 : 82 );
         int w = di->rcItem.right - di->rcItem.left, h = di->rcItem.bottom - di->rcItem.top;
         RECT rc = { 0, 0, w, h }, tr;
         int cy = h / 2;
@@ -15102,7 +16014,7 @@ BOOL ui_menu_handle( UINT msg, LPARAM lp, LRESULT *result )
             HPEN op = SelectObject( dc, GetStockObject( NULL_PEN ) );
 
             ob = SelectObject( dc, hb );
-            RoundRect( dc, ui_scale( 4 ), ui_scale( 1 ), w - ui_scale( 4 ) + 1, h - ui_scale( 1 ) + 1, ui_scale( 8 ), ui_scale( 8 ) );
+            RoundRect( dc, ui_scale( 2 ), 0, w - ui_scale( 2 ) + 1, h + 1, ui_scale( 3 ), ui_scale( 3 ) );
             SelectObject( dc, ob );
             SelectObject( dc, op );
             DeleteObject( hb );
@@ -15463,7 +16375,7 @@ BOOL ui_choose_icon( HWND owner, const WCHAR *key )
 
 /* Fake application: a Start-menu / desktop shortcut made from any program or picture. The chosen
  * file is what it launches; optionally another picture or exe supplies its icon. */
-BOOL ui_fake_app_create( HWND owner, int csidl, WCHAR *lnk_out, int len )
+static BOOL fake_app_old( HWND owner, int csidl, WCHAR *lnk_out, int len )
 {
     static const WCHAR target_filter[] = L"Programs and pictures\0*.exe;*.lnk;*.bat;*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.ico\0All files (*.*)\0*.*\0\0";
     WCHAR target[MAX_PATH], dir[MAX_PATH], lnk[MAX_PATH], name[96], icon_src[MAX_PATH];
@@ -15536,6 +16448,11 @@ BOOL ui_custom_shortcut_create( HWND owner, int csidl, WCHAR *lnk_out, int len )
     int i, res;
 
     cs_name[0] = cs_target[0] = cs_icon[0] = 0;
+    if (cs_pre_target[0])
+    {
+        lstrcpynW( cs_target, cs_pre_target, MAX_PATH );
+        ui_display_name( cs_target, cs_name, ARRAY_SIZE(cs_name) );
+    }
     memset( fl, 0, sizeof(fl) );
     fl[0].kind = FFK_NOTE; fl[0].label = L"Name, icon and the file or folder it opens. The target is optional - empty opens the file manager.";
     fl[1].kind = FFK_EDIT; fl[1].label = L"Name"; fl[1].buf = cs_name; fl[1].cap = 100;
@@ -15582,4 +16499,10 @@ BOOL ui_custom_shortcut_create( HWND owner, int csidl, WCHAR *lnk_out, int len )
     if (cs_icon[0]) ui_icon_override_set( lnk, cs_icon );
     if (lnk_out) lstrcpynW( lnk_out, lnk, len );
     return TRUE;
+}
+
+BOOL ui_fake_app_create( HWND owner, int csidl, WCHAR *lnk_out, int len )
+{
+    (void)fake_app_old;
+    return ui_custom_shortcut_create( owner, csidl, lnk_out, len );
 }

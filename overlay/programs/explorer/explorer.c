@@ -14798,17 +14798,17 @@ static LONG WINAPI fm_crash_filter( EXCEPTION_POINTERS *ep )
 static void fm_apply_app_icon( void )
 {
     WCHAR src[MAX_PATH];
-    HICON big = NULL, small = NULL;
+    HICON ico_l = NULL, ico_s = NULL;
 
     if (ui_icon_override_get( L"@fmapp", src, ARRAY_SIZE(src) ))
     {
-        big = icon_from_source( src, 32 );
-        small = icon_from_source( src, 16 );
+        ico_l = icon_from_source( src, 32 );
+        ico_s = icon_from_source( src, 16 );
     }
-    if (!big) big = fa_make_icon( FAI_FOLDER, 32 );
-    if (!small) small = fa_make_icon( FAI_FOLDER, 16 );
-    if (big) SendMessageW( main_wnd, WM_SETICON, ICON_BIG, (LPARAM)big );
-    if (small) SendMessageW( main_wnd, WM_SETICON, ICON_SMALL, (LPARAM)small );
+    if (!ico_l) ico_l = fa_make_icon( FAI_FOLDER, 32 );
+    if (!ico_s) ico_s = fa_make_icon( FAI_FOLDER, 16 );
+    if (ico_l) SendMessageW( main_wnd, WM_SETICON, ICON_BIG, (LPARAM)ico_l );
+    if (ico_s) SendMessageW( main_wnd, WM_SETICON, ICON_SMALL, (LPARAM)ico_s );
 }
 
 static BOOL fm_native_run( HINSTANCE inst, const WCHAR *root, const WCHAR *select )

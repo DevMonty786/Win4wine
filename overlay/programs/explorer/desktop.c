@@ -4908,7 +4908,7 @@ static const WCHAR *const edge_names[]   = { L"Bottom", L"Top", L"Left", L"Right
 static const WCHAR *const align_names[]  = { L"Start", L"Center", L"End" };
 static const WCHAR *const style_names[]  = { L"Windows 10 dark", L"Windows 10 light", L"Accent colour", L"Classic" };
 static const WCHAR *const sep_names[]    = { L"None", L"Thin", L"Medium", L"Bold" };
-static const WCHAR *const shape_names[]  = { L"None", L"Circle", L"Rounded square", L"Square" };
+static const WCHAR *const icon_shape_names[]  = { L"None", L"Circle", L"Rounded square", L"Square" };
 static const WCHAR *const ind_names[]    = { L"From the app icon", L"Random per app", L"Custom colour" };
 static const WCHAR *const zone_names[]   = { L"India (IST, UTC+5:30)", L"System local time", L"UTC", L"Custom offset" };
 static const WCHAR *const date_names[]   = { L"28-12-2026  (dd-MM-yyyy)", L"28/12/2026  (dd/MM/yyyy)", L"12/28/2026  (MM/dd/yyyy)",
@@ -5073,7 +5073,7 @@ static void build_taskbar(void)
 
     heading( L"Icons and text" );
     slider( L"Taskbar icon size", &tb_cfg.icon_scale, 50, 130, L" %" );
-    combo( L"Shape behind taskbar icons", &tb_cfg.icon_shape, shape_names, 4 );
+    combo( L"Shape behind taskbar icons", &tb_cfg.icon_shape, icon_shape_names, 4 );
     slider( L"Taskbar text boldness (400 normal, 700 bold)", &tb_cfg.text_weight, 300, 900, L"" );
 
     heading( L"Line under running apps" );

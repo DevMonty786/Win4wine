@@ -3595,6 +3595,21 @@ void tb_settings_defaults(void)
     tb_cfg.indicator_color      = WIN10_ACCENT;
     tb_cfg.indicator_thickness  = 3;
     tb_cfg.indicator_length_pct = 100;
+    tb_cfg.icon_scale           = 100;
+    tb_cfg.icon_shape           = 0;
+    tb_cfg.text_weight          = 400;
+    tb_cfg.bar_float            = FALSE;
+    tb_cfg.bar_margin           = 40;
+    tb_cfg.bar_gap              = 8;
+    tb_cfg.tile_w_adj           = 100;
+    tb_cfg.tile_lv              = 10;
+    tb_cfg.sp_row_h             = 40;
+    tb_cfg.sp_list_w            = 0;
+    tb_cfg.sp_rail_w            = 48;
+    tb_cfg.bar_bg_mode          = 0;
+    tb_cfg.bar_bg_alpha         = 70;
+    tb_cfg.bar_bg_dy            = 0;
+    tb_cfg.tile_h_adj           = 100;
 
     tb_cfg.start_image[0]       = 0;
 
@@ -3728,7 +3743,29 @@ void tb_settings_load(void)
     read_color( key, L"Accent",           &tb_cfg.accent );
     read_int( key, L"IndicatorMode",      &tb_cfg.indicator_mode, 0, 2 );
     read_color( key, L"IndicatorColor",   &tb_cfg.indicator_color );
-    read_int( key, L"IndicatorThickness", &tb_cfg.indicator_thickness, 1, 6 );
+    read_int( key, L"IndicatorThickness", &tb_cfg.indicator_thickness, 1, 60 );
+    read_int( key, L"IconScale",          &tb_cfg.icon_scale, 50, 130 );
+    read_int( key, L"IconShape",          &tb_cfg.icon_shape, 0, 3 );
+    read_int( key, L"TextWeight",         &tb_cfg.text_weight, 300, 900 );
+    { int f = tb_cfg.bar_float; read_int( key, L"BarFloat", &f, 0, 1 ); tb_cfg.bar_float = f != 0; }
+    read_int( key, L"BarMargin",          &tb_cfg.bar_margin, 0, 300 );
+    read_int( key, L"BarGap",             &tb_cfg.bar_gap, 0, 60 );
+    read_int( key, L"TileWidthAdj",       &tb_cfg.tile_w_adj, 50, 200 );
+    read_int( key, L"TileLevel",          &tb_cfg.tile_lv, 1, 20 );
+    read_int( key, L"SpRowHeight",        &tb_cfg.sp_row_h, 24, 72 );
+    read_int( key, L"SpListWidth",        &tb_cfg.sp_list_w, 0, 520 );
+    read_int( key, L"SpRailWidth",        &tb_cfg.sp_rail_w, 32, 96 );
+    read_int( key, L"BarBgMode",          &tb_cfg.bar_bg_mode, 0, 3 );
+    read_int( key, L"BarBgAlpha",         &tb_cfg.bar_bg_alpha, 0, 100 );
+    read_int( key, L"BarBgDy",            &tb_cfg.bar_bg_dy, -200, 200 );
+    {
+        DWORD type, size = sizeof(tb_cfg.bar_bg_image) - sizeof(WCHAR);
+
+        if (!RegQueryValueExW( key, L"BarBgImage", NULL, &type, (BYTE *)tb_cfg.bar_bg_image, &size ) && type == REG_SZ)
+            tb_cfg.bar_bg_image[size / sizeof(WCHAR)] = 0;
+        else tb_cfg.bar_bg_image[0] = 0;
+    }
+    read_int( key, L"TileHeightAdj",      &tb_cfg.tile_h_adj, 50, 200 );
     read_int( key, L"IndicatorLength",    &tb_cfg.indicator_length_pct, 10, 100 );
 
     size = sizeof(tb_cfg.start_image) - sizeof(WCHAR);
@@ -3746,7 +3783,7 @@ void tb_settings_load(void)
 
     read_bool( key, L"ClassicStart",      &tb_cfg.classic_start );
     read_int( key, L"SpLayout",           &tb_cfg.sp_layout, 0, 3 );
-    read_int( key, L"SpListMode",         &tb_cfg.sp_list_mode, 0, 4 );
+    read_int( key, L"SpListMode",         &tb_cfg.sp_list_mode, 0, 6 );
     read_int( key, L"SpPaneMode",         &tb_cfg.sp_pane_mode, 0, 3 );
     read_bool( key, L"SpListCollapsed",   &tb_cfg.sp_list_collapsed );
     read_bool( key, L"SpTilesCollapsed",  &tb_cfg.sp_tiles_collapsed );
@@ -3933,6 +3970,22 @@ void tb_settings_save(void)
     write_dword( key, L"IndicatorColor",     tb_cfg.indicator_color );
     write_dword( key, L"IndicatorThickness", tb_cfg.indicator_thickness );
     write_dword( key, L"IndicatorLength",    tb_cfg.indicator_length_pct );
+    write_dword( key, L"IconScale",          tb_cfg.icon_scale );
+    write_dword( key, L"IconShape",          tb_cfg.icon_shape );
+    write_dword( key, L"TextWeight",         tb_cfg.text_weight );
+    write_dword( key, L"BarFloat",           tb_cfg.bar_float );
+    write_dword( key, L"BarMargin",          tb_cfg.bar_margin );
+    write_dword( key, L"BarGap",             tb_cfg.bar_gap );
+    write_dword( key, L"TileWidthAdj",       tb_cfg.tile_w_adj );
+    write_dword( key, L"TileLevel",          tb_cfg.tile_lv );
+    write_dword( key, L"SpRowHeight",        tb_cfg.sp_row_h );
+    write_dword( key, L"SpListWidth",        tb_cfg.sp_list_w );
+    write_dword( key, L"SpRailWidth",        tb_cfg.sp_rail_w );
+    write_dword( key, L"BarBgMode",          tb_cfg.bar_bg_mode );
+    write_dword( key, L"BarBgAlpha",         tb_cfg.bar_bg_alpha );
+    write_dword( key, L"BarBgDy",            tb_cfg.bar_bg_dy );
+    write_string( key, L"BarBgImage",        tb_cfg.bar_bg_image );
+    write_dword( key, L"TileHeightAdj",      tb_cfg.tile_h_adj );
 
     write_string( key, L"StartImage",        tb_cfg.start_image );
 
@@ -4795,7 +4848,7 @@ enum { W_HEADING, W_NOTE, W_TOGGLE, W_SLIDER, W_COMBO, W_COLOR, W_BUTTON, W_ROW,
 
 enum
 {
-    ACT_NONE, ACT_WALLPAPER, ACT_START_IMAGE, ACT_START_DEFAULT, ACT_USER_IMAGE, ACT_USER_IMAGE_CLEAR, ACT_SP_BG_IMAGE, ACT_SP_BG_CLEAR,
+    ACT_NONE, ACT_WALLPAPER, ACT_START_IMAGE, ACT_START_DEFAULT, ACT_USER_IMAGE, ACT_USER_IMAGE_CLEAR, ACT_SP_BG_IMAGE, ACT_SP_BG_CLEAR, ACT_BAR_BG_IMAGE, ACT_BAR_BG_CLEAR,
     ACT_SHUFFLE, ACT_PIN_ADD, ACT_PIN_REMOVE, ACT_TILE_ADD, ACT_TILE_REMOVE, ACT_LINK_ADD_BUILTIN,
     ACT_LINK_ADD_FILE, ACT_LINK_REMOVE, ACT_RESET, ACT_DESK_SIZE, ACT_DESK_RESETPOS,
     ACT_APP_LIST, ACT_APP_TILE, ACT_APP_PIN, ACT_APP_DESK, ACT_ICON_POWER, ACT_ICON_DOCS, ACT_ICON_PICS,
@@ -4855,14 +4908,16 @@ static const WCHAR *const edge_names[]   = { L"Bottom", L"Top", L"Left", L"Right
 static const WCHAR *const align_names[]  = { L"Start", L"Center", L"End" };
 static const WCHAR *const style_names[]  = { L"Windows 10 dark", L"Windows 10 light", L"Accent colour", L"Classic" };
 static const WCHAR *const sep_names[]    = { L"None", L"Thin", L"Medium", L"Bold" };
+static const WCHAR *const shape_names[]  = { L"None", L"Circle", L"Rounded square", L"Square" };
 static const WCHAR *const ind_names[]    = { L"From the app icon", L"Random per app", L"Custom colour" };
 static const WCHAR *const zone_names[]   = { L"India (IST, UTC+5:30)", L"System local time", L"UTC", L"Custom offset" };
 static const WCHAR *const date_names[]   = { L"28-12-2026  (dd-MM-yyyy)", L"28/12/2026  (dd/MM/yyyy)", L"12/28/2026  (MM/dd/yyyy)",
                                              L"2026-12-28  (yyyy-MM-dd)", L"Mon, 28 Dec 2026" };
 static const WCHAR *const theme_names[]  = { L"System default", L"Windows 10 light", L"Windows 10 dark", L"Accent colour" };
+static const WCHAR *const barbg_names[]  = { L"Fill", L"Fit", L"Stretch", L"Tile" };
 static const WCHAR *const wall_names[]   = { L"Fill", L"Fit", L"Stretch", L"Tile", L"Center" };
 static const WCHAR *const layout_names[] = { L"App list left, tiles right", L"App list on top, tiles below", L"Tiles on top, app list below", L"App list right, tiles left" };
-static const WCHAR *const view_names[]   = { L"List", L"Two columns", L"Grid of 4 icons", L"Grid of 5 icons", L"Tiles (random size and colour)" };
+static const WCHAR *const view_names[]   = { L"List", L"Two columns", L"Grid of 4 icons", L"Grid of 5 icons", L"Tiles (random size and colour)", L"Grid of 2 icons", L"Grid of 3 icons" };
 static const WCHAR *const pane_names[]   = { L"Tiles only", L"Links only", L"Tiles on top, links below", L"Links on top, tiles below" };
 static const WCHAR *const power_names[]  = { L"Left (vertical)", L"Right (vertical)", L"Top (horizontal)", L"Bottom (horizontal)" };
 static const WCHAR *const shape_names[]  = { L"Circle", L"Rounded square", L"Square" };
@@ -5004,10 +5059,27 @@ static void build_taskbar(void)
     toggle( L"Show system tray icons", &tb_cfg.show_tray );
     combo( L"Line between pinned shortcuts and running apps", &tb_cfg.separator, sep_names, 4 );
 
+    heading( L"Taskbar background picture" );
+    button( L"Choose a background picture...", ACT_BAR_BG_IMAGE, GLYPH_PICTURE );
+    button( L"Remove the background picture", ACT_BAR_BG_CLEAR, GLYPH_CLOSE );
+    combo( L"Picture fit", &tb_cfg.bar_bg_mode, barbg_names, 4 );
+    slider( L"Picture visibility", &tb_cfg.bar_bg_alpha, 0, 100, L" %" );
+    slider( L"Picture position up / down", &tb_cfg.bar_bg_dy, -200, 200, L" px" );
+
+    heading( L"Floating bar" );
+    toggle( L"Floating bar (detached from the screen edge)", &tb_cfg.bar_float );
+    w = slider( L"Space at both ends", &tb_cfg.bar_margin, 0, 300, L" px" );              depends( w, &tb_cfg.bar_float, TRUE );
+    w = slider( L"Gap from the screen edge", &tb_cfg.bar_gap, 0, 60, L" px" );             depends( w, &tb_cfg.bar_float, TRUE );
+
+    heading( L"Icons and text" );
+    slider( L"Taskbar icon size", &tb_cfg.icon_scale, 50, 130, L" %" );
+    combo( L"Shape behind taskbar icons", &tb_cfg.icon_shape, shape_names, 4 );
+    slider( L"Taskbar text boldness (400 normal, 700 bold)", &tb_cfg.text_weight, 300, 900, L"" );
+
     heading( L"Line under running apps" );
     combo( L"Line colour", &tb_cfg.indicator_mode, ind_names, 3 );
     w = colorw( L"Custom line colour", &tb_cfg.indicator_color );                           depends( w, &tb_cfg.indicator_mode, TB_IND_CUSTOM );
-    slider( L"Line thickness", &tb_cfg.indicator_thickness, 1, 6, L" px" );
+    slider( L"Line thickness (very thick highlights the whole button)", &tb_cfg.indicator_thickness, 1, 60, L" px" );
     slider( L"Line length (100% covers the whole icon and title)", &tb_cfg.indicator_length_pct, 10, 100, L" %" );
 }
 
@@ -5055,7 +5127,7 @@ static void build_start(void)
 
     heading( L"Layout" );
     combo( L"Start panel layout", &tb_cfg.sp_layout, layout_names, 4 );
-    combo( L"All apps view", &tb_cfg.sp_list_mode, view_names, 5 );
+    combo( L"All apps view", &tb_cfg.sp_list_mode, view_names, 7 );
     combo( L"Right pane", &tb_cfg.sp_pane_mode, pane_names, 4 );
     toggle( L"Random tile background colours", &tb_cfg.sp_random_colors );
     toggle( L"Collapse the app list", &tb_cfg.sp_list_collapsed );
@@ -5070,6 +5142,14 @@ static void build_start(void)
     heading( L"User picture and name" );
     toggle( L"Show the user section in the Start panel", &tb_cfg.sp_show_user );
     toggle( L"Liquid glass on the Start panel (background only)", &tb_cfg.sp_glass );
+    heading( L"Sizes" );
+    slider( L"App list row height", &tb_cfg.sp_row_h, 24, 72, L" px" );
+    slider( L"App list width (0 = automatic)", &tb_cfg.sp_list_w, 0, 520, L" px" );
+    slider( L"Power column button size", &tb_cfg.sp_rail_w, 32, 96, L" px" );
+    heading( L"Tile size" );
+    slider( L"Overall tile size (1-20, 10 = normal)", &tb_cfg.tile_lv, 1, 20, L"" );
+    slider( L"Tile width", &tb_cfg.tile_w_adj, 50, 200, L" %" );
+    slider( L"Tile height", &tb_cfg.tile_h_adj, 50, 200, L" %" );
     heading( L"Start panel background" );
     slider( L"Transparency", &tb_cfg.sp_transparency, 0, 90, L" %" );
     toggle( L"Use my own background colour", &tb_cfg.sp_use_color );
@@ -5958,6 +6038,17 @@ static void do_action( const struct widget *w, int x, int y )
             lstrcpynW( tb_cfg.sp_bg_image, path, MAX_PATH );
             tb_settings_apply();
         }
+        break;
+    case ACT_BAR_BG_IMAGE:
+        if (ui_browse_file( win, path, ARRAY_SIZE(path), img_filter ))
+        {
+            lstrcpynW( tb_cfg.bar_bg_image, path, MAX_PATH );
+            tb_settings_apply();
+        }
+        break;
+    case ACT_BAR_BG_CLEAR:
+        tb_cfg.bar_bg_image[0] = 0;
+        tb_settings_apply();
         break;
     case ACT_SP_BG_CLEAR:
         tb_cfg.sp_bg_image[0] = 0;

@@ -1412,7 +1412,7 @@ static BOOL clock_two_lines(void)
 
 static void compute_bar_rect(void)
 {
-    int sw, sh, full, cross, thick, len, off;
+    int sw, sh, full, cross, thick, len, off, gap;
 
     get_screen_size( &sw, &sh );
     full = tb_is_horizontal() ? sw : sh;
@@ -1431,12 +1431,24 @@ static void compute_bar_rect(void)
     default:              off = full - len; break;
     }
 
+    gap = 0;
+    if (tb_cfg.bar_float)
+    {
+        int mg = ui_scale( tb_cfg.bar_margin );
+
+        gap = ui_scale( tb_cfg.bar_gap );
+        if (len > full - 2 * mg - ui_scale( 240 )) len = max( ui_scale( 240 ), full - 2 * mg );
+        if (len > full) len = full;
+        if (off < mg) off = mg;
+        if (off + len > full - mg) off = max( 0, full - mg - len );
+    }
+
     switch (tb_cfg.edge)
     {
-    case TB_EDGE_TOP:    SetRect( &bar_rect, off, 0, off + len, thick ); break;
-    case TB_EDGE_LEFT:   SetRect( &bar_rect, 0, off, thick, off + len ); break;
-    case TB_EDGE_RIGHT:  SetRect( &bar_rect, sw - thick, off, sw, off + len ); break;
-    default:             SetRect( &bar_rect, off, sh - thick, off + len, sh ); break;
+    case TB_EDGE_TOP:    SetRect( &bar_rect, off, gap, off + len, gap + thick ); break;
+    case TB_EDGE_LEFT:   SetRect( &bar_rect, gap, off, gap + thick, off + len ); break;
+    case TB_EDGE_RIGHT:  SetRect( &bar_rect, sw - gap - thick, off, sw - gap, off + len ); break;
+    default:             SetRect( &bar_rect, off, sh - gap - thick, off + len, sh - gap ); break;
     }
 }
 
@@ -1713,6 +1725,8 @@ static void layout_taskbar(void)
 
     icon_sz = cross * 55 / 100;
     icon_sz = max( ui_scale( 16 ), min( ui_scale( 48 ), icon_sz ));
+    icon_sz = icon_sz * tb_cfg.icon_scale / 100;
+    icon_sz = max( ui_scale( 12 ), min( cross - ui_scale( 4 ), icon_sz ));
     btn_len = icon_sz + ui_scale( horiz ? 22 : 16 );
     titled = tb_cfg.show_titles && (horiz || cross >= ui_scale( 120 ));
 
@@ -1899,6 +1913,8 @@ static void edge_strip( RECT *r, BOOL inner, int thick )
     }
 }
 
+static void draw_bar_picture(void);
+
 static void rebuild_bg(void)
 {
     RECT all;
@@ -1936,6 +1952,8 @@ static void rebuild_bg(void)
     }
     else ui_fill( &bg, &all, base, 255 );
 
+    draw_bar_picture();
+
     if (tb_cfg.glass)
     {
         RECT strip;
@@ -1965,6 +1983,52 @@ static void rebuild_bg(void)
     }
     GdiFlush();
     bg_valid = TRUE;
+}
+
+/* optional taskbar background picture (fill / fit / stretch / tile) blended into the cached background */
+static DWORD *barbg_argb;
+static WCHAR barbg_path[MAX_PATH];
+#define BARBG_SIZE 512
+
+static void draw_bar_picture(void)
+{
+    int x, y, side, ox, oy, dy = ui_scale( tb_cfg.bar_bg_dy );
+
+    if (!tb_cfg.bar_bg_image[0] || !tb_cfg.bar_bg_alpha) return;
+    if (!barbg_argb || lstrcmpW( barbg_path, tb_cfg.bar_bg_image ))
+    {
+        free( barbg_argb );
+        barbg_argb = malloc( (size_t)BARBG_SIZE * BARBG_SIZE * sizeof(DWORD) );
+        lstrcpynW( barbg_path, tb_cfg.bar_bg_image, MAX_PATH );
+        if (!barbg_argb || !ui_load_image_argb( tb_cfg.bar_bg_image, BARBG_SIZE, barbg_argb ))
+        {
+            free( barbg_argb );
+            barbg_argb = NULL;
+            return;
+        }
+    }
+    side = tb_cfg.bar_bg_mode == 1 ? min( cw, ch ) : max( cw, ch );
+    if (side < 1) return;
+    ox = (cw - side) / 2;
+    oy = (ch - side) / 2 + dy;
+    for (y = 0; y < ch; y++)
+        for (x = 0; x < cw; x++)
+        {
+            int sx, sy;
+            DWORD p, a;
+
+            switch (tb_cfg.bar_bg_mode)
+            {
+            case 2:  sx = x * BARBG_SIZE / cw; sy = (y - dy) * BARBG_SIZE / ch; break;
+            case 3:  sx = (x % ch) * BARBG_SIZE / ch; sy = ((y - dy) % ch + ch) % ch * BARBG_SIZE / ch; break;
+            default: sx = (x - ox) * BARBG_SIZE / side; sy = (y - oy) * BARBG_SIZE / side; break;
+            }
+            if (sx < 0 || sy < 0 || sx >= BARBG_SIZE || sy >= BARBG_SIZE) continue;
+            p = barbg_argb[sy * BARBG_SIZE + sx];
+            a = (p >> 24) * tb_cfg.bar_bg_alpha / 100;
+            p = (p & 0x00ffffff) | (a << 24);
+            ui_blend_argb( &bg, x, y, &p, 1, 1 );
+        }
 }
 
 /* a tray icon window repaints its own area from the cached background */
@@ -2061,6 +2125,18 @@ static void draw_content( HDC dc, const RECT *rc, HICON icon, const WCHAR *title
     if (!with_title) ix = rc->left + (w - icon_sz) / 2;
     else ix = mirror ? rc->right - pad - icon_sz : rc->left + pad;
 
+    if (icon && tb_cfg.icon_shape)
+    {
+        int pd = max( 2, icon_sz / 6 ), rad = tb_cfg.icon_shape == 1 ? icon_sz + 2 * pd : tb_cfg.icon_shape == 2 ? icon_sz / 3 : 0;
+        HBRUSH pb = CreateSolidBrush( ui_blend( tb_base_color(), tb_text_color(), 16 ));
+        HBRUSH ob = SelectObject( dc, pb );
+        HPEN op = SelectObject( dc, GetStockObject( NULL_PEN ));
+
+        RoundRect( dc, ix - pd, iy - pd, ix + icon_sz + pd + 1, iy + icon_sz + pd + 1, rad, rad );
+        SelectObject( dc, op );
+        SelectObject( dc, ob );
+        DeleteObject( pb );
+    }
     if (icon) DrawIconEx( dc, ix, iy, icon, icon_sz, icon_sz, 0, NULL, DI_NORMAL );
 
     if (with_title)
@@ -4656,8 +4732,8 @@ void taskbar_init( HWND hwnd )
     wc.lpszClassName = L"WineActionCenter";
     RegisterClassExW( &wc );
 
-    font_ui    = ui_create_font( ui_scale( 12 ), FW_NORMAL );
-    font_small = ui_create_font( ui_scale( 11 ), FW_NORMAL );
+    font_ui    = ui_create_font( ui_scale( 12 ), tb_cfg.text_weight );
+    font_small = ui_create_font( ui_scale( 11 ), tb_cfg.text_weight );
     font_big   = ui_create_font( ui_scale( 34 ), FW_LIGHT );
 
     reveal_wnd = CreateWindowExW( WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
@@ -4688,9 +4764,22 @@ void taskbar_show(void)
 /* called by tb_settings_apply() after any setting changed */
 void taskbar_settings_changed(void)
 {
+    static int font_weight = 400;
+
     if (!tray_wnd) return;
 
     bg_valid = FALSE;
+
+    if (font_weight != tb_cfg.text_weight)
+    {
+        HFONT of1 = font_ui, of2 = font_small;
+
+        font_weight = tb_cfg.text_weight;
+        font_ui = ui_create_font( ui_scale( 12 ), font_weight );
+        font_small = ui_create_font( ui_scale( 11 ), font_weight );
+        if (of1) DeleteObject( of1 );
+        if (of2) DeleteObject( of2 );
+    }
 
     if (!tb_cfg.reveal_auto) fs_active = FALSE;
     if (hidden && !eff_autohide())

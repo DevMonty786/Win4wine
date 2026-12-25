@@ -235,7 +235,7 @@ static const WCHAR *bar_label( int idx )
 
 static void get_bar_item_rect( int idx, RECT *rc )
 {
-    int t = S( 48 );
+    int t = S( tb_cfg.sp_rail_w );
 
     if (power_vertical())
     {
@@ -459,6 +459,8 @@ static void tile_dims( int shape, int level, int max_w, int *w, int *h )
     case TILE_VRECT:  *w = base; *h = base * 2; break;
     default:          *w = base * 2; *h = base; break;
     }
+    *w = *w * (50 + 5 * tb_cfg.tile_lv) / 100 * tb_cfg.tile_w_adj / 100;
+    *h = *h * (50 + 5 * tb_cfg.tile_lv) / 100 * tb_cfg.tile_h_adj / 100;
     if (max_w > 0 && *w > max_w)
     {
         *h = *h * max_w / *w;
@@ -749,13 +751,13 @@ static void layout_cells_pass(void)
                     if (e >= 0)
                     {
                         add_cell( CELL_APP, e, 0, r_lbody.left, r_lbody.top + y - list_scroll, r_lbody.right,
-                                  r_lbody.top + y + S( 40 ) - list_scroll );
-                        y += S( 40 );
+                                  r_lbody.top + y + S( tb_cfg.sp_row_h ) - list_scroll );
+                        y += S( tb_cfg.sp_row_h );
                         continue;
                     }
                     add_cell( CELL_FOLDER, li[k].group, 0, r_lbody.left, r_lbody.top + y - list_scroll, r_lbody.right,
-                              r_lbody.top + y + S( 40 ) - list_scroll );
-                    y += S( 40 );
+                              r_lbody.top + y + S( tb_cfg.sp_row_h ) - list_scroll );
+                    y += S( tb_cfg.sp_row_h );
                     if (group_is_open( group_names[li[k].group] ))
                         for (i = 0; i < n_vis; i++)
                             if (!lstrcmpiW( entries[vis[i]].group, group_names[li[k].group] ))
@@ -769,9 +771,9 @@ static void layout_cells_pass(void)
             free( li );
             app_content_h = y;
         }
-        else if (mode == SP_VIEW_2COL || mode == SP_VIEW_GRID4 || mode == SP_VIEW_GRID5)
+        else if (mode == SP_VIEW_2COL || mode == SP_VIEW_GRID2 || mode == SP_VIEW_GRID3 || mode == SP_VIEW_GRID4 || mode == SP_VIEW_GRID5)
         {
-            int cols = mode == SP_VIEW_2COL ? 2 : (mode == SP_VIEW_GRID4 ? 4 : 5);
+            int cols = mode == SP_VIEW_2COL ? 2 : (mode == SP_VIEW_GRID2 ? 2 : (mode == SP_VIEW_GRID3 ? 3 : (mode == SP_VIEW_GRID4 ? 4 : 5)));
             int cw = max( 1, bw / cols), rh = mode == SP_VIEW_2COL ? S( 44 ) : S( 84 );
 
             for (i = 0; i < n_vis; i++)
@@ -826,7 +828,7 @@ static void layout_cells_pass(void)
 
     if (show_links)
     {
-        int rh = S( 40 );
+        int rh = S( tb_cfg.sp_row_h );
 
         for (i = 0; i < tb_cfg.link_count; i++)
             SetRect( &link_rc[i], r_kbody.left, r_kbody.top + i * rh - links_scroll, r_kbody.right,
@@ -875,7 +877,7 @@ static int chevron_for( BOOL list, BOOL collapsed )
 static void layout_panel(void)
 {
     int sw = GetSystemMetrics( SM_CXSCREEN ), sh = GetSystemMetrics( SM_CYSCREEN );
-    int bar_t = S( 48 ), hdr = S( 36 ), strip = S( 40 ), unit = S( 100 );
+    int bar_t = S( tb_cfg.sp_rail_w ), hdr = S( 36 ), strip = S( 40 ), unit = S( 100 );
     int layout = tb_cfg.sp_layout, lm = tb_cfg.sp_list_mode, pos = power_pos();
     BOOL stacked = layout == SP_LIST_TOP || layout == SP_TILES_TOP;
     BOOL list_col = tb_cfg.sp_list_collapsed;
@@ -889,12 +891,15 @@ static void layout_panel(void)
     switch (lm)
     {
     case SP_VIEW_2COL:  wl = S( 380 ); break;
+    case SP_VIEW_GRID2: wl = S( 2 * 110 + 24 ); break;
+    case SP_VIEW_GRID3: wl = S( 3 * 100 + 24 ); break;
     case SP_VIEW_GRID4: wl = S( 4 * 84 + 24 ); break;
     case SP_VIEW_GRID5: wl = S( 5 * 80 + 24 ); break;
     case SP_VIEW_TILES: wl = S( 360 ); break;
     default:            wl = S( 296 ); break;
     }
-    bar_w = (bar_expanded && power_vertical()) ? S( 200 ) : S( 48 );   /* expanded strip pushes the content aside */
+    if (tb_cfg.sp_list_w > 0 && (lm == SP_VIEW_LIST || lm == SP_VIEW_2COL || lm == SP_VIEW_TILES)) wl = S( tb_cfg.sp_list_w );
+    bar_w = (bar_expanded && power_vertical()) ? S( 200 ) : S( tb_cfg.sp_rail_w );   /* expanded strip pushes the content aside */
     avail_h = sh - (tb_is_horizontal() ? tb_cfg.thickness : 0) - S( 8 );
 
     for (ncols = 3; ncols > 0; ncols--)
@@ -1856,7 +1861,7 @@ static void paint_panel( HDC hdc )
                     SelectObject( cv.dc, old_font );
                 }
             }
-            else if (tb_cfg.sp_list_mode == SP_VIEW_GRID4 || tb_cfg.sp_list_mode == SP_VIEW_GRID5)
+            else if (tb_cfg.sp_list_mode == SP_VIEW_GRID2 || tb_cfg.sp_list_mode == SP_VIEW_GRID3 || tb_cfg.sp_list_mode == SP_VIEW_GRID4 || tb_cfg.sp_list_mode == SP_VIEW_GRID5)
             {
                 RECT t = c->rc;
                 int isz = S( 32 );
@@ -2134,7 +2139,7 @@ static void ensure_selection_visible(void)
 static void move_selection( int dir )
 {
     int mode = tb_cfg.sp_list_mode;
-    int cols = mode == SP_VIEW_2COL ? 2 : (mode == SP_VIEW_GRID4 ? 4 : (mode == SP_VIEW_GRID5 ? 5 : 1));
+    int cols = mode == SP_VIEW_2COL || mode == SP_VIEW_GRID2 ? 2 : (mode == SP_VIEW_GRID3 ? 3 : (mode == SP_VIEW_GRID4 ? 4 : (mode == SP_VIEW_GRID5 ? 5 : 1)));
 
     if (!n_vis) return;
     if (sel_vis < 0) sel_vis = dir > 0 ? 0 : n_vis - 1;

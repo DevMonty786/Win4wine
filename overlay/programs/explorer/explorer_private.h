@@ -60,7 +60,7 @@ struct tb_tile
 /* start panel layouts */
 enum { SP_LIST_LEFT, SP_LIST_TOP, SP_TILES_TOP, SP_LIST_RIGHT };
 /* app list views */
-enum { SP_VIEW_LIST, SP_VIEW_2COL, SP_VIEW_GRID4, SP_VIEW_GRID5, SP_VIEW_TILES };
+enum { SP_VIEW_LIST, SP_VIEW_2COL, SP_VIEW_GRID4, SP_VIEW_GRID5, SP_VIEW_TILES, SP_VIEW_GRID2, SP_VIEW_GRID3 };
 /* right pane contents */
 enum { SP_PANE_TILES, SP_PANE_LINKS, SP_PANE_TILES_LINKS, SP_PANE_LINKS_TILES };
 enum { SP_POWER_LEFT, SP_POWER_RIGHT, SP_POWER_TOP, SP_POWER_BOTTOM };
@@ -108,6 +108,22 @@ struct tb_settings
     COLORREF indicator_color;
     int      indicator_thickness;  /* 1..6 px */
     int      indicator_length_pct; /* 10..100 */
+    int      icon_scale;           /* 50..130: taskbar icon size in percent of automatic */
+    int      icon_shape;           /* 0 none, 1 circle, 2 rounded, 3 square plate behind taskbar icons */
+    int      text_weight;          /* 300..900 taskbar text boldness */
+    BOOL     bar_float;            /* floating bar: detached from the screen edge */
+    int      bar_margin;           /* floating: space at both ends of the bar, 0..300 px */
+    int      bar_gap;              /* floating: gap between the bar and the screen edge, 0..60 px */
+    WCHAR    bar_bg_image[MAX_PATH];/* taskbar background picture (empty = none) */
+    int      bar_bg_mode;          /* 0 fill, 1 fit, 2 stretch, 3 tile */
+    int      bar_bg_alpha;         /* 0..100 */
+    int      bar_bg_dy;            /* -200..200 px: vertical offset of the picture */
+    int      tile_lv;              /* 1..20 overall Start tile size (10 = normal) */
+    int      sp_row_h;             /* 24..72 px: app list / links row height */
+    int      sp_list_w;            /* 0 = automatic, else 160..520 px: app list width */
+    int      sp_rail_w;            /* 32..96 px: power column button size */
+    int      tile_w_adj;           /* 50..200 % Start tile width */
+    int      tile_h_adj;           /* 50..200 % Start tile height */
 
     /* start button */
     WCHAR    start_image[MAX_PATH];/* empty = built-in 9 box logo */
